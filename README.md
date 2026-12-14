@@ -50,7 +50,7 @@ Environment: `HB_CDP` (default `http://127.0.0.1:9224`), `HB_STATE`
 
 | Command | What it does |
 |---|---|
-| `navigate <url>` | Navigate active tab (creates one if none), clears frame state, waits, snapshots |
+| `navigate <url> [--settle]` | Navigate active tab (creates one if none), clears frame state, waits (`--settle` adds 2s quiet netidle), snapshots |
 | `snapshot [--full]` | Dump elements as refs (focused on `main`/`article`/`#content` by default; `--full` scans full `body`, max 300) |
 | `find <text>` | Filter last snapshot by name/role |
 | `click <ref> [--wait-text S] [--wait-selector CSS] [--timeout N]` | Optional pre-wait, then trusted-input click (scrolls + re-measures), re-snapshots |
@@ -83,7 +83,17 @@ Environment: `HB_CDP` (default `http://127.0.0.1:9224`), `HB_STATE`
 | `tab <index\|targetId>` | Switch active tab, persist in `active.json`, re-snapshot |
 | `newtab [url]` | Open a new tab (`PUT` with `GET` fallback), switch to it, snapshot |
 | `closetab [index\|id]` | Close target (or active) tab, fall back cleanly, print remaining tabs |
-| `screenshot [--out PATH]` | PNG of the viewport |
+| `screenshot [--out PATH] [--full]` | PNG of the viewport (`--full` captures full scrollable page via `captureBeyondViewport`) |
+| `pdf [--out PATH] [--landscape] [--no-background] [--format Letter\|A4\|Legal] [--scale N] [--margin-top-mm N ...]` | Export active page to PDF via `Page.printToPDF` (`STATE/pdf-<ts>.pdf` default) |
+| `emulate <desktop\|mobile\|tablet\|clear\|status>` / `emulate ua\|geo\|tz\|lang ...` | Apply/inspect per-session device/UA/geolocation/timezone/locale overrides |
+| `net <start\|stop\|list\|clear\|bodies\|body>` | Background network capture (`STATE/net-<port>.jsonl`, cap 500, headers/cookies redacted; `body` requires `net bodies on`) |
+| `console [start\|stop\|list\|clear] [--limit N] [--clear]` | Background console & exception capture (`STATE/console.jsonl`, cap 500) |
+| `record <start\|stop\|list\|replay> [name] [--dry-run]` | Record CLI commands + timing into `STATE/records/<name>.jsonl` and replay them |
+| `trace <start\|stop> [--categories ...] [--out PATH]` | Capture Chromium performance trace (`Tracing.start`/`end`) to `STATE/trace-<ts>.json` |
+| `links [--same-host]` | Deduplicated `[{text, href}]` from last snapshot DOM (`--same-host` filters to current host) |
+| `images` | `[{alt, src, w, h}]` from last snapshot DOM |
+| `meta` | Page metadata (`title`, `description`, `canonical`, `lang`, `og`) from last snapshot |
+| `attr <ref> <attr>` | Live DOM `getAttribute` lookup for a snapshot ref |
 
 Refs are per snapshot generation: after any navigation or frame switch, re-run `snapshot`
 (actions auto-snapshot and report the new title/URL).
@@ -110,6 +120,19 @@ Refs are per snapshot generation: after any navigation or frame switch, re-run `
   default `500` ms with zero inflight requests). Pass `--wait-text` or `--wait-selector`
   directly to `click`/`type`/`fill`/`check`/`uncheck`/`select`.
 
+- **Shared collector daemon (`net`, `console`, `trace`, `emulate`):** Because Chromium
+  resets `Network`/`Runtime`/`Tracing`/`Emulation` per-client state when a WebSocket
+  disconnects, `hb` uses a single detached background collector (`_collector`, listening on
+  a loopback TCP port with a per-session token recorded in `collector.json`) bound to the
+  active tab. `net start`, `console start`, `trace start`, and non-clear `emulate` commands
+  attach to or configure that collector; `net stop`, `console stop`, `trace stop`, and
+  `emulate clear` disable their feature and exit the collector once idle.
+- **Session journal (`record`):** When `STATE/records/.active` holds a recording name,
+  `main()` tees stdout and appends `{ts, argv, summary, ms}` to
+  `STATE/records/<name>.jsonl` after each command (excluding `record` and `_collector`).
+  `record replay` re-executes saved `argv` steps sequentially (or prints the plan with
+  `--dry-run`).
+
 ## Known limits
 
 - **Frames:** Same-origin iframes (and `about:srcdoc`) work reliably via
@@ -129,6 +152,20 @@ Refs are per snapshot generation: after any navigation or frame switch, re-run `
   in a fresh WebSocket may or may not see the already-paused modal depending on Chromium's
   per-client dialog queue; for predictable non-blocking automation, set
   `hb config dialog accept` or `dismiss` *before* clicking the trigger.
+- **Emulation & geolocation permissions:** `emulate` overrides are per-session (never
+  saved to `config.json`, not re-applied after browser/tab restart) and are held on the
+  active tab via the background collector until `emulate clear` or tab close.
+  `emulate geo` uses the `Emulation` domain only (site geolocation permission prompts still
+  depend on browser permissions), and `Emulation.setLocaleOverride` soft-fails with a
+  `notes` field if unsupported or conflicting.
+- **Network/console collector scope & privacy:** The collector attaches to one active tab
+  at a time (re-run `net start`/`console start` if switching to a `newtab`); buffers are
+  capped at 500 entries. Request/response headers, cookies, `postData`, and bodies are
+  never logged automatically; `net body <requestId>` requires `net bodies on` and depends
+  on Chromium still holding the resource in memory (`No data found` if evicted).
+- **Traces & `attr` locators:** `trace` JSON files can be large depending on page
+  activity and `--categories`. `attr <ref> <attr>` re-resolves the element via `id`,
+  `href`, `name`, `label`, or `(x, y)` coordinates, so it is best-effort on mutated DOMs.
 
 ## Hermes Agent skill
 
@@ -146,6 +183,8 @@ work that previously needed a frontier model.
   Hermes) so secrets never enter the conversation. Sessions persist in the Chromium profile.
 - `cookies` redacts values by default (only showing `value_length`); pass `--show-values`
   only when explicitly needed.
+- `net` never records cookies, auth headers, `postData`, or response bodies automatically;
+  `net body <requestId>` is strictly on-demand and gated behind `net bodies on`.
 - `js` / `jsfile` is arbitrary code execution in the page — that's the point, and the risk.
 
 ## License

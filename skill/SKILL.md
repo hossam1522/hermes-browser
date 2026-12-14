@@ -14,7 +14,7 @@ hacer que el modelo escriba Python/JS por turno. El CLI vive en el contenedor:
 
 ```bash
 # Navegación y pestañas
-docker exec hermes python3 /opt/data/browser/hb.py navigate <url>     # abre/navega pestaña activa y snapshot
+docker exec hermes python3 /opt/data/browser/hb.py navigate <url> [--settle]  # abre/navega, --settle espera 2s netidle y snapshot
 docker exec hermes python3 /opt/data/browser/hb.py reload [--hard]    # recarga (--hard ignora caché) y snapshot
 docker exec hermes python3 /opt/data/browser/hb.py back               # historial atrás + snapshot
 docker exec hermes python3 /opt/data/browser/hb.py forward            # historial adelante + snapshot
@@ -59,7 +59,18 @@ docker exec hermes python3 /opt/data/browser/hb.py cookie-set <name> <val> [--do
 docker exec hermes python3 /opt/data/browser/hb.py viewport <w> <h> | viewport clear
 docker exec hermes python3 /opt/data/browser/hb.py js "<expr>"
 docker exec hermes python3 /opt/data/browser/hb.py jsfile /ruta/script.js
-docker exec hermes python3 /opt/data/browser/hb.py screenshot --out /opt/data/browser-hb/9224/shot.png
+docker exec hermes python3 /opt/data/browser/hb.py screenshot [--out PATH] [--full]
+docker exec hermes python3 /opt/data/browser/hb.py pdf [--out PATH] [--format A4|Letter|Legal] [--landscape] [--no-background] [--scale 1.0] [--margin-top-mm N]
+
+# Emulación, red, consola, grabación y metadatos
+docker exec hermes python3 /opt/data/browser/hb.py emulate <desktop|mobile|tablet|clear|status>
+docker exec hermes python3 /opt/data/browser/hb.py emulate <ua|tz|lang> "<valor|clear>" | emulate geo <lat> <lng> | emulate geo clear
+docker exec hermes python3 /opt/data/browser/hb.py net start | stop | list [--filter S] [--type fetch|xhr|document] [--limit 50] | clear
+docker exec hermes python3 /opt/data/browser/hb.py net bodies <on|off> | net body <requestId>
+docker exec hermes python3 /opt/data/browser/hb.py console [start|stop|list|clear] [--limit 50] [--clear]
+docker exec hermes python3 /opt/data/browser/hb.py record start [name] | stop [name] | list | replay <name|json> [--dry-run]
+docker exec hermes python3 /opt/data/browser/hb.py trace start [--categories devtools.timeline] | stop [--out PATH]
+docker exec hermes python3 /opt/data/browser/hb.py links [--same-host] | images | meta | attr <ref> <attr>
 ```
 
 ## Cookbook de bucles (barato en tokens y determinista)
@@ -81,7 +92,17 @@ docker exec hermes python3 /opt/data/browser/hb.py screenshot --out /opt/data/br
    - `hover <ref_img>` → `wait text "..."` → `snapshot` para ver los enlaces recién mostrados.
 6. **Scroll / paginación / SPAs:**
    - `scroll bottom` (devuelve `scrollY` e `in_view_refs`) o `scroll <ref>`.
-   - `wait netidle --timeout 10` o `wait selector ".item"` antes de `snapshot --full` si `main` omite barras/modales.
+   - `wait netidle --timeout 10` o `navigate <url> --settle` antes de `snapshot --full` si `main` omite barras/modales.
+7. **Exportar PDF o captura completa:**
+   - `navigate <url> --settle` → `pdf --format A4 --out /tmp/doc.pdf` (o `screenshot --full --out /tmp/full.png`).
+8. **Emulación móvil / zona horaria / idioma:**
+   - `emulate mobile` (mantiene 390×844 dpr 3 + touch + UA iPhone en la sesión) → `screenshot` / `snapshot` → `emulate clear` al acabar.
+9. **Depurar red y consola sin ruido ni fugas:**
+   - `net start` + `console start` → `navigate` / `click` → `net list --type fetch` / `console --limit 20`.
+   - Solo si necesitas cuerpo de respuesta: `net bodies on` → `net body <requestId>`. Al final: `net stop` + `console stop`.
+10. **Grabar flujo y extraer estructura:**
+    - `record start flujo` → pasos (`navigate`, `click`, `fill`...) → `record stop flujo` → `record replay flujo --dry-run` (o sin `--dry-run` para re-ejecutar).
+    - `meta`, `links --same-host`, `images`, `attr e1 href` leen del último snapshot/DOM sin escribir JS.
 
 ## Cuándo NO usarlo
 

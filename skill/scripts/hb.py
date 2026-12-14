@@ -5,7 +5,8 @@ Commands print compact JSON. Refs (e1, e2...) are stable within a snapshot gener
 like Claude-in-Chrome element ids. CDP endpoint: HB_CDP env (default http://127.0.0.1:9224).
 State: snapshot json in HB_STATE env (default ~/.cache/hermes-browser/<port>/).
 """
-import argparse, base64, json, os, sys, time, urllib.parse, urllib.request
+import argparse, base64, io, json, os, re, secrets, socket, subprocess, sys, time, urllib.parse, urllib.request
+from collections import deque
 from pathlib import Path
 
 CDP = os.environ.get("HB_CDP", "http://127.0.0.1:9224").rstrip("/")
@@ -41,6 +42,38 @@ def _frame_path():
 
 def _config_path():
     return _state_dir() / "config.json"
+
+
+def _emulate_path():
+    return _state_dir() / "emulate.json"
+
+
+def _net_path():
+    return _state_dir() / f"net-{PORT}.jsonl"
+
+
+def _net_config_path():
+    return _state_dir() / "net_config.json"
+
+
+def _console_path():
+    return _state_dir() / "console.jsonl"
+
+
+def _collector_path():
+    return _state_dir() / "collector.json"
+
+
+def _records_dir():
+    return _state_dir() / "records"
+
+
+def _record_active_path():
+    return _records_dir() / ".active"
+
+
+def _trace_active_path():
+    return _state_dir() / "trace_active.json"
 
 
 def _read_json(path, default):
@@ -167,6 +200,14 @@ def create_tab(url):
 def ws_connect(target):
     from websockets.sync.client import connect
     return connect(target["webSocketDebuggerUrl"], open_timeout=12)
+
+
+_REAL_PAGES = pages
+_REAL_WS_CONNECT = ws_connect
+
+
+def _is_real_runtime():
+    return pages is _REAL_PAGES and ws_connect is _REAL_WS_CONNECT
 
 
 class DialogPendingError(RuntimeError):
@@ -416,11 +457,49 @@ def build_snap_js(full=False):
       }});
     }}
   }}
+  const links = [];
+  const seenHref = new Set();
+  const images = [];
+  if (root) {{
+    for (const a of root.querySelectorAll('a[href]')) {{
+      const href = a.href || a.getAttribute('href') || '';
+      if (!href || seenHref.has(href)) continue;
+      seenHref.add(href);
+      const txt = (a.getAttribute('aria-label') || a.innerText || a.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 120);
+      links.push({{text: txt, href}});
+      if (links.length >= 500) break;
+    }}
+    for (const img of root.querySelectorAll('img')) {{
+      const b = img.getBoundingClientRect();
+      const src = img.currentSrc || img.getAttribute('src') || img.getAttribute('data-src') || '';
+      images.push({{
+        alt: (img.getAttribute('alt') || '').trim().slice(0, 120),
+        src,
+        w: Math.round(b.width || img.naturalWidth || 0),
+        h: Math.round(b.height || img.naturalHeight || 0),
+      }});
+      if (images.length >= 300) break;
+    }}
+  }}
+  const og = {{}};
+  document.querySelectorAll('meta[property^="og:"]').forEach(m => {{
+    const k = m.getAttribute('property');
+    if (k) og[k] = m.getAttribute('content') || '';
+  }});
+  const descEl = document.querySelector('meta[name="description"]') || document.querySelector('meta[property="og:description"]');
+  const canEl = document.querySelector('link[rel="canonical"]');
+  const meta = {{
+    title: document.title || '',
+    description: descEl ? (descEl.getAttribute('content') || '') : '',
+    canonical: canEl ? (canEl.getAttribute('href') || '') : '',
+    lang: (document.documentElement && document.documentElement.lang) || '',
+    og,
+  }};
   const title = document.title;
   const url = location.href;
   const h1 = (document.querySelector('h1')||{{}}).innerText || '';
   const text = (document.body ? document.body.innerText : '').slice(0, 6000);
-  return JSON.stringify({{title, url, h1: h1.trim().slice(0,200), count: els.length, truncated: els.length>=MAX, elements: els, text}});
+  return JSON.stringify({{title, url, h1: h1.trim().slice(0,200), count: els.length, truncated: els.length>=MAX, elements: els, text, links, images, meta}});
 }})()
 """
 
@@ -638,12 +717,36 @@ def _scroll_and_measure(c, el):
     return x + ox, y + oy
 
 
+def _check_covered_by(c, el, fx, fy):
+    """Best-effort check whether an overlay covers `el` at frame-local point (fx, fy)."""
+    try:
+        find_js = _find_el_js(el)
+        cov = c.ev(f"""(() => {{
+  const e = {find_js};
+  if (!e) return null;
+  const hit = document.elementFromPoint({float(fx)}, {float(fy)});
+  if (!hit || hit === e || e.contains(hit) || hit.contains(e)) return null;
+  return {{tag: (hit.tagName || '').toLowerCase(), id: hit.id || ''}};
+}})()""")
+        if isinstance(cov, dict) and cov.get("tag"):
+            return cov
+    except DialogPendingError:
+        raise
+    except Exception:
+        pass
+    return None
+
+
 def click_xy(c, x, y, el=None):
     # Scroll target into view FIRST (snapshot coords may be stale/offscreen),
     # then re-measure viewport coords, then dispatch trusted mouse events.
+    covered_by = None
+    ox, oy = 0.0, 0.0
     try:
         if el is not None:
+            ox, oy = _frame_viewport_offset(c)
             x, y = _scroll_and_measure(c, el)
+            covered_by = _check_covered_by(c, el, x - ox, y - oy)
         else:
             ox, oy = _frame_viewport_offset(c)
             x, y = x + ox, y + oy
@@ -654,6 +757,7 @@ def click_xy(c, x, y, el=None):
     for typ in ("mousePressed", "mouseReleased"):
         c.send("Input.dispatchMouseEvent", {"type": typ, "x": x, "y": y, "button": "left", "clickCount": 1})
         time.sleep(0.08)
+    return covered_by
 
 
 KEY_DEFS = {
@@ -826,7 +930,7 @@ def cmd_click(args):
     el = find_el(snap, args.ref)
     def f(c):
         _run_action_waits(c, args)
-        click_xy(c, el["x"], el["y"], el)
+        cov = click_xy(c, el["x"], el["y"], el)
         # clicar cambia URL en la mayoria de enlaces; esperar a que termine la navegacion
         deadline = time.time() + 10
         while time.time() < deadline:
@@ -845,6 +949,10 @@ def cmd_click(args):
         wait_ready(c, 10)
         s = do_snapshot(c)
         out = {"clicked": args.ref, "name": el["name"], "title": s["title"], "url": s["url"], "count": s["count"]}
+        if cov:
+            out["covered_by"] = cov["tag"]
+            if cov.get("id"):
+                out["covered_by_id"] = cov["id"]
         print(json.dumps(_with_dialogs(c, out), ensure_ascii=False))
     with_page(f)
 
@@ -1495,8 +1603,13 @@ def cmd_navigate(args):
     def f(c):
         c.send("Page.navigate", {"url": args.url})
         wait_ready(c, 20)
+        settled = None
+        if getattr(args, "settle", False):
+            settled, _ = wait_netidle(c, timeout=10, quiet_ms=2000)
         s = do_snapshot(c)
         out = {"title": s["title"], "url": s["url"], "h1": s["h1"], "count": s["count"]}
+        if settled is not None:
+            out["settled"] = bool(settled)
         print(json.dumps(_with_dialogs(c, out), ensure_ascii=False))
     with_page(f, use_frame=False)
 
@@ -1518,8 +1631,13 @@ def cmd_js(args):
 def cmd_screenshot(args):
     out = args.out or str(_state_dir() / "shot.png")
     def f(c):
-        r = c.send("Page.captureScreenshot", {"format": "png"})
-        Path(out).write_bytes(base64.b64decode(r["data"]))
+        params = {"format": "png"}
+        if getattr(args, "full", False):
+            params["captureBeyondViewport"] = True
+        r = c.send("Page.captureScreenshot", params)
+        out_p = Path(out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(base64.b64decode(r["data"]))
         print(out)
     with_page(f)
 
@@ -1589,6 +1707,8 @@ def cmd_closetab(args):
     else:
         close_idx, target_to_close = find_tab(ps, args.target)
     tid = page_id(target_to_close)
+    if _is_real_runtime():
+        _collector_stop_if_target(tid)
     try:
         http_json(f"/json/close/{urllib.parse.quote(tid, safe='')}")
     except json.JSONDecodeError:
@@ -1631,6 +1751,1218 @@ def cmd_wait(args):
         }
         print(json.dumps(_with_dialogs(c, out), ensure_ascii=False))
     with_page(f)
+
+
+PDF_FORMATS = {
+    "letter": (8.5, 11.0, "Letter"),
+    "a4": (8.27, 11.69, "A4"),
+    "legal": (8.5, 14.0, "Legal"),
+}
+
+
+def cmd_pdf(args):
+    fmt_key = (args.format or "Letter").strip().lower()
+    if fmt_key not in PDF_FORMATS:
+        raise SystemExit(f"formato PDF invalido: {args.format} (usa Letter|A4|Legal)")
+    pw, ph, canonical_fmt = PDF_FORMATS[fmt_key]
+    out_path = Path(args.out) if args.out else (_state_dir() / f"pdf-{int(time.time())}.pdf")
+    params = {
+        "landscape": bool(args.landscape),
+        "printBackground": not bool(args.no_background),
+        "scale": float(args.scale),
+        "paperWidth": pw,
+        "paperHeight": ph,
+    }
+    for arg_name, cdp_name in (
+        ("margin_top_mm", "marginTop"),
+        ("margin_bottom_mm", "marginBottom"),
+        ("margin_left_mm", "marginLeft"),
+        ("margin_right_mm", "marginRight"),
+    ):
+        val = getattr(args, arg_name, None)
+        if val is not None:
+            params[cdp_name] = round(float(val) / 25.4, 4)
+
+    def f(c):
+        try:
+            r = c.send("Page.printToPDF", params)
+        except Exception as e:
+            print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+            sys.exit(1)
+        data_b64 = r.get("data") or ""
+        raw = base64.b64decode(data_b64)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(raw)
+        pages_cnt = len(re.findall(rb"/Type\s*/Page\b(?!s)", raw))
+        out = {"ok": True, "path": str(out_path), "bytes": len(raw), "format": canonical_fmt}
+        if pages_cnt > 0:
+            out["pages"] = pages_cnt
+        print(json.dumps(out, ensure_ascii=False))
+
+    with_page(f, use_frame=False)
+
+
+EMULATE_PRESETS = {
+    "desktop": {
+        "width": 1440,
+        "height": 900,
+        "deviceScaleFactor": 1,
+        "mobile": False,
+        "touch": False,
+        "ua": "",
+    },
+    "mobile": {
+        "width": 390,
+        "height": 844,
+        "deviceScaleFactor": 3,
+        "mobile": True,
+        "touch": True,
+        "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+    },
+    "tablet": {
+        "width": 768,
+        "height": 1024,
+        "deviceScaleFactor": 2,
+        "mobile": True,
+        "touch": True,
+        "ua": "Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+    },
+}
+
+
+def _emulate_clear_cmds():
+    return [
+        ("Emulation.clearDeviceMetricsOverride", {}, False),
+        ("Emulation.setTouchEmulationEnabled", {"enabled": False}, True),
+        ("Emulation.setUserAgentOverride", {"userAgent": ""}, True),
+        ("Emulation.clearGeolocationOverride", {}, True),
+        ("Emulation.setTimezoneOverride", {"timezoneId": ""}, True),
+        ("Emulation.setLocaleOverride", {"locale": ""}, True),
+        ("Network.setExtraHTTPHeaders", {"headers": {}}, True),
+    ]
+
+
+def _apply_cdp_ops(c, ops):
+    notes = []
+    for method, params, soft in ops:
+        try:
+            c.send(method, params)
+        except Exception as e:
+            if not soft:
+                raise
+            notes.append(f"{method}: {e}")
+    return notes
+
+
+def cmd_emulate(args):
+    action = (args.action or "").strip().lower()
+    rest = list(args.rest or [])
+    if action == "status":
+        st = _read_json(_emulate_path(), {"active": False, "preset": None})
+        print(json.dumps(st, ensure_ascii=False))
+        return
+
+    st = _read_json(_emulate_path(), {"active": False, "preset": None})
+    ops = []
+    out = {"ok": True, "emulate": action}
+
+    if action in EMULATE_PRESETS:
+        if rest:
+            raise SystemExit(f"uso: emulate {action}")
+        p = EMULATE_PRESETS[action]
+        ops.append(("Emulation.setDeviceMetricsOverride", {
+            "width": p["width"],
+            "height": p["height"],
+            "deviceScaleFactor": p["deviceScaleFactor"],
+            "mobile": p["mobile"],
+        }, False))
+        ops.append(("Emulation.setTouchEmulationEnabled", {"enabled": p["touch"]}, True))
+        ops.append(("Emulation.setUserAgentOverride", {"userAgent": p["ua"]}, True))
+        st.update({
+            "active": action != "desktop",
+            "preset": action,
+            "viewport": {"width": p["width"], "height": p["height"], "dpr": p["deviceScaleFactor"], "mobile": p["mobile"], "touch": p["touch"]},
+            "ua": p["ua"],
+            "updated_at": int(time.time()),
+        })
+        out.update({"width": p["width"], "height": p["height"], "dpr": p["deviceScaleFactor"], "mobile": p["mobile"], "touch": p["touch"]})
+        if p["ua"]:
+            out["ua"] = p["ua"]
+    elif action == "clear":
+        if rest:
+            raise SystemExit("uso: emulate clear")
+        ops = _emulate_clear_cmds()
+        st = {"active": False, "preset": None, "updated_at": int(time.time())}
+        out["active"] = False
+    elif action == "ua":
+        if not rest:
+            raise SystemExit('uso: emulate ua "<UA string>" | emulate ua clear')
+        ua_str = "" if (len(rest) == 1 and rest[0] == "clear") else " ".join(rest)
+        ops.append(("Network.setUserAgentOverride", {"userAgent": ua_str}, False))
+        st.update({"active": bool(ua_str) or st.get("active", False), "ua": ua_str, "updated_at": int(time.time())})
+        out["ua"] = ua_str
+    elif action == "geo":
+        if len(rest) == 1 and rest[0] == "clear":
+            ops.append(("Emulation.clearGeolocationOverride", {}, False))
+            st.pop("geo", None)
+            st["updated_at"] = int(time.time())
+            out["cleared"] = True
+        elif len(rest) == 2:
+            try:
+                lat = float(rest[0])
+                lng = float(rest[1])
+            except ValueError:
+                raise SystemExit("uso: emulate geo <lat> <lng> | emulate geo clear")
+            if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+                raise SystemExit("coordenadas fuera de rango (-90..90, -180..180)")
+            ops.append(("Emulation.setGeolocationOverride", {"latitude": lat, "longitude": lng, "accuracy": 100}, False))
+            st.update({"active": True, "geo": {"latitude": lat, "longitude": lng}, "updated_at": int(time.time())})
+            out.update({"latitude": lat, "longitude": lng, "note": "Solo dominio Emulation; el permiso de geolocalizacion depende del navegador/sitio"})
+        else:
+            raise SystemExit("uso: emulate geo <lat> <lng> | emulate geo clear")
+    elif action == "tz":
+        if len(rest) != 1:
+            raise SystemExit('uso: emulate tz "<IANA>" | emulate tz clear')
+        tz_id = "" if rest[0] == "clear" else rest[0]
+        ops.append(("Emulation.setTimezoneOverride", {"timezoneId": tz_id}, False))
+        if tz_id:
+            st.update({"active": True, "tz": tz_id, "updated_at": int(time.time())})
+        else:
+            st.pop("tz", None)
+            st["updated_at"] = int(time.time())
+        out["tz"] = tz_id
+    elif action == "lang":
+        if len(rest) != 1:
+            raise SystemExit("uso: emulate lang <locale> | emulate lang clear")
+        loc = "" if rest[0] == "clear" else rest[0]
+        headers = {"Accept-Language": loc} if loc else {}
+        ops.append(("Network.setExtraHTTPHeaders", {"headers": headers}, False))
+        ops.append(("Emulation.setLocaleOverride", {"locale": loc}, True))
+        if loc:
+            st.update({"active": True, "lang": loc, "updated_at": int(time.time())})
+        else:
+            st.pop("lang", None)
+            st["updated_at"] = int(time.time())
+        out["lang"] = loc
+    else:
+        raise SystemExit(f"accion emulate desconocida: {action}")
+
+    if action == "clear" and _is_real_runtime():
+        _collector_try_request({"cmd": "configure", "clear_emulation": True})
+
+    def f(c):
+        try:
+            notes = _apply_cdp_ops(c, ops)
+        except Exception as e:
+            if action == "ua":
+                # Fallback to Emulation.setUserAgentOverride if Network fails
+                try:
+                    c.send("Emulation.setUserAgentOverride", {"userAgent": out.get("ua", "")})
+                    notes = []
+                except Exception as e2:
+                    print(json.dumps({"ok": False, "emulate": action, "error": str(e2)}, ensure_ascii=False))
+                    sys.exit(1)
+            else:
+                print(json.dumps({"ok": False, "emulate": action, "error": str(e)}, ensure_ascii=False))
+                sys.exit(1)
+        if notes:
+            out["notes"] = notes
+
+    with_page(f, use_frame=False)
+    _write_json(_emulate_path(), st)
+
+    if action != "clear" and _is_real_runtime():
+        # Keep emulation active across subsequent CLI invocations via the shared collector session.
+        hold_ops = [[m, prm, soft] for m, prm, soft in ops]
+        keep = (action != "desktop") or bool(st.get("geo") or st.get("tz") or st.get("lang"))
+        _collector_sync_emulation(hold_ops, keep=keep)
+
+    print(json.dumps(out, ensure_ascii=False))
+
+
+_NET_ALLOWED_KEYS = ("ts", "requestId", "method", "url", "type", "status", "mime", "encodedDataLength", "errorText", "canceled")
+_RING_CAP = 500
+
+
+def _read_jsonl(path):
+    if not path.exists():
+        return []
+    out = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                out.append(obj)
+        except Exception:
+            continue
+    return out
+
+
+def _write_jsonl_atomic(path, items):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    content = "".join(json.dumps(it, ensure_ascii=False) + "\n" for it in items)
+    tmp.write_text(content, encoding="utf-8")
+    tmp.replace(path)
+
+
+def _merge_net_entries(records, cap=_RING_CAP):
+    """Merge Network lifecycle events by requestId, stripping headers/cookies/bodies, capped at `cap`."""
+    by_id = {}
+    order = []
+    for rec in records:
+        rid = str(rec.get("requestId") or "")
+        if not rid:
+            continue
+        if rid not in by_id:
+            by_id[rid] = {"requestId": rid}
+            order.append(rid)
+        cur = by_id[rid]
+        for k in _NET_ALLOWED_KEYS:
+            if k in rec and rec[k] not in (None, ""):
+                if k == "ts" and "ts" in cur:
+                    continue
+                cur[k] = rec[k]
+    if cap and len(order) > cap:
+        order = order[-cap:]
+    return [by_id[rid] for rid in order]
+
+
+def _trim_console_entries(entries, cap=_RING_CAP):
+    if cap and len(entries) > cap:
+        return entries[-cap:]
+    return entries
+
+
+def _net_bodies_enabled():
+    cfg = _read_json(_net_config_path(), {})
+    return bool(cfg.get("bodies", False))
+
+
+def _set_net_bodies_enabled(val):
+    cfg = _read_json(_net_config_path(), {})
+    cfg["bodies"] = bool(val)
+    _write_json(_net_config_path(), cfg)
+
+
+def _format_console_args(args_list):
+    parts = []
+    for a in args_list or []:
+        if not isinstance(a, dict):
+            parts.append(str(a)[:500])
+            continue
+        if "value" in a:
+            v = a["value"]
+            parts.append(json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v))
+        elif "description" in a:
+            parts.append(str(a["description"]))
+        else:
+            parts.append(str(a.get("type", "")))
+    return " ".join(parts)[:2000]
+
+
+class CollectorDaemon:
+    """Single background CDP collector handling Network, Runtime/Log, Tracing, and Emulation keepalive."""
+
+    def __init__(self, ws, target_id="", ws_url=""):
+        self.ws = ws
+        self.target_id = target_id
+        self.ws_url = ws_url
+        self._id = 0
+        self.net = False
+        self.console = False
+        self.bodies = _net_bodies_enabled()
+        self.tracing = False
+        self.emulation_ops = []
+        self.trace_events = []
+        self.trace_complete = False
+        self._net_lines = 0
+        self._console_lines = 0
+        self.running = True
+        self.token = secrets.token_hex(16)
+
+    def _next_id(self):
+        self._id += 1
+        return self._id
+
+    def cdp_send(self, method, params=None, timeout=15):
+        mid = self._next_id()
+        self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        deadline = time.time() + timeout
+        while True:
+            rem = max(0.05, deadline - time.time())
+            raw = self.ws.recv(timeout=rem)
+            m = json.loads(raw)
+            if "id" not in m and "method" in m:
+                self.handle_event(m)
+                continue
+            if m.get("id") == mid:
+                if "error" in m:
+                    raise RuntimeError(f"{method}: {m['error']}")
+                return m.get("result", {})
+
+    def handle_event(self, m):
+        method = m.get("method")
+        params = m.get("params") or {}
+        if self.net:
+            ev = None
+            if method == "Network.requestWillBeSent":
+                req = params.get("request") or {}
+                ev = {
+                    "ts": round(time.time(), 3),
+                    "event": "request",
+                    "requestId": params.get("requestId", ""),
+                    "method": req.get("method", ""),
+                    "url": req.get("url", ""),
+                    "type": params.get("type", ""),
+                }
+            elif method == "Network.responseReceived":
+                resp = params.get("response") or {}
+                ev = {
+                    "ts": round(time.time(), 3),
+                    "event": "response",
+                    "requestId": params.get("requestId", ""),
+                    "status": resp.get("status"),
+                    "mime": resp.get("mimeType", ""),
+                    "type": params.get("type", ""),
+                }
+            elif method == "Network.loadingFinished":
+                ev = {
+                    "ts": round(time.time(), 3),
+                    "event": "finished",
+                    "requestId": params.get("requestId", ""),
+                    "encodedDataLength": params.get("encodedDataLength", 0),
+                }
+            elif method == "Network.loadingFailed":
+                ev = {
+                    "ts": round(time.time(), 3),
+                    "event": "failed",
+                    "requestId": params.get("requestId", ""),
+                    "errorText": params.get("errorText", ""),
+                    "canceled": bool(params.get("canceled")),
+                }
+            if ev and ev.get("requestId"):
+                np = _net_path()
+                np.parent.mkdir(parents=True, exist_ok=True)
+                with np.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
+                self._net_lines += 1
+                if self._net_lines > 800:
+                    merged = _merge_net_entries(_read_jsonl(np), cap=_RING_CAP)
+                    _write_jsonl_atomic(np, merged)
+                    self._net_lines = len(merged)
+
+        if self.console:
+            cent = None
+            if method == "Runtime.consoleAPICalled":
+                frames = (params.get("stackTrace") or {}).get("callFrames") or []
+                top = frames[0] if frames else {}
+                cent = {
+                    "ts": round(time.time(), 3),
+                    "kind": "console",
+                    "level": params.get("type", "log"),
+                    "text": _format_console_args(params.get("args")),
+                    "url": top.get("url", ""),
+                    "line": top.get("lineNumber"),
+                }
+            elif method == "Runtime.exceptionThrown":
+                ed = params.get("exceptionDetails") or {}
+                exc = ed.get("exception") or {}
+                msg = exc.get("description") or exc.get("value") or ed.get("text") or "Uncaught exception"
+                cent = {
+                    "ts": round(time.time(), 3),
+                    "kind": "exception",
+                    "level": "error",
+                    "text": str(msg)[:2000],
+                    "url": ed.get("url", ""),
+                    "line": ed.get("lineNumber"),
+                }
+            elif method == "Log.entryAdded":
+                ent = params.get("entry") or {}
+                cent = {
+                    "ts": round(time.time(), 3),
+                    "kind": "log",
+                    "level": ent.get("level", "info"),
+                    "source": ent.get("source", ""),
+                    "text": str(ent.get("text", ""))[:2000],
+                    "url": ent.get("url", ""),
+                    "line": ent.get("lineNumber"),
+                }
+            if cent is not None:
+                cp = _console_path()
+                cp.parent.mkdir(parents=True, exist_ok=True)
+                with cp.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(cent, ensure_ascii=False) + "\n")
+                self._console_lines += 1
+                if self._console_lines > _RING_CAP:
+                    trimmed = _trim_console_entries(_read_jsonl(cp), cap=_RING_CAP)
+                    _write_jsonl_atomic(cp, trimmed)
+                    self._console_lines = len(trimmed)
+
+        if self.tracing:
+            if method == "Tracing.dataCollected":
+                vals = params.get("value") or []
+                if isinstance(vals, list):
+                    self.trace_events.extend(vals)
+            elif method == "Tracing.tracingComplete":
+                self.trace_complete = True
+
+    def _maybe_idle_stop(self):
+        return not (self.net or self.console or self.tracing or bool(self.emulation_ops))
+
+    def _switch_target_if_needed(self, tid, ws_url):
+        if not tid or tid == self.target_id or not ws_url:
+            return
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+        self.ws = ws_connect({"webSocketDebuggerUrl": ws_url})
+        self.target_id = tid
+        self.ws_url = ws_url
+        if self.net:
+            self.cdp_send("Network.enable")
+        if self.console:
+            self.cdp_send("Runtime.enable")
+            try:
+                self.cdp_send("Log.enable")
+            except Exception:
+                pass
+
+    def handle_ipc(self, req):
+        cmd = req.get("cmd")
+        if cmd == "ping":
+            return {
+                "ok": True,
+                "pid": os.getpid(),
+                "targetId": self.target_id,
+                "net": self.net,
+                "console": self.console,
+                "bodies": self.bodies,
+                "tracing": self.tracing,
+                "emulation": bool(self.emulation_ops),
+            }
+        if cmd == "configure":
+            self._switch_target_if_needed(req.get("targetId"), req.get("ws_url"))
+            if "net" in req and req["net"] is not None:
+                want_net = bool(req["net"])
+                if want_net and not self.net:
+                    self.cdp_send("Network.enable")
+                elif not want_net and self.net:
+                    try:
+                        self.cdp_send("Network.disable")
+                    except Exception:
+                        pass
+                self.net = want_net
+            if "console" in req and req["console"] is not None:
+                want_con = bool(req["console"])
+                if want_con and not self.console:
+                    self.cdp_send("Runtime.enable")
+                    try:
+                        self.cdp_send("Log.enable")
+                    except Exception:
+                        pass
+                self.console = want_con
+            if "bodies" in req and req["bodies"] is not None:
+                self.bodies = bool(req["bodies"])
+            if req.get("clear_emulation"):
+                for m, prm, soft in _emulate_clear_cmds():
+                    try:
+                        self.cdp_send(m, prm)
+                    except Exception:
+                        if not soft:
+                            raise
+                self.emulation_ops = []
+            if "emulation" in req and req["emulation"] is not None:
+                ops = req["emulation"]
+                for item in ops:
+                    m, prm, soft = item[0], item[1], bool(item[2]) if len(item) > 2 else True
+                    try:
+                        self.cdp_send(m, prm)
+                    except Exception:
+                        if not soft:
+                            raise
+                self.emulation_ops = ops if req.get("keep_emulation", True) else []
+            stopping = self._maybe_idle_stop()
+            if stopping:
+                self.running = False
+            return {"ok": True, "net": self.net, "console": self.console, "bodies": self.bodies, "stopping": stopping}
+        if cmd == "get_body":
+            rid = req.get("requestId", "")
+            try:
+                res = self.cdp_send("Network.getResponseBody", {"requestId": rid})
+                return {"ok": True, "body": res.get("body", ""), "base64Encoded": bool(res.get("base64Encoded"))}
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+        if cmd == "clear_net":
+            np = _net_path()
+            if np.exists():
+                np.write_text("", encoding="utf-8")
+            self._net_lines = 0
+            return {"ok": True}
+        if cmd == "clear_console":
+            cp = _console_path()
+            if cp.exists():
+                cp.write_text("", encoding="utf-8")
+            self._console_lines = 0
+            return {"ok": True}
+        if cmd == "trace_start":
+            self._switch_target_if_needed(req.get("targetId"), req.get("ws_url"))
+            cats = req.get("categories") or "devtools.timeline"
+            self.trace_events = []
+            self.trace_complete = False
+            self.cdp_send("Tracing.start", {"categories": cats})
+            self.tracing = True
+            return {"ok": True, "tracing": True, "categories": cats}
+        if cmd == "trace_stop":
+            if not self.tracing:
+                return {"ok": False, "error": "no hay traza activa"}
+            self.trace_complete = False
+            self.cdp_send("Tracing.end")
+            deadline = time.time() + 15.0
+            while not self.trace_complete and time.time() < deadline:
+                try:
+                    raw = self.ws.recv(timeout=0.2)
+                    m = json.loads(raw)
+                    if "id" not in m and "method" in m:
+                        self.handle_event(m)
+                except Exception as e:
+                    if "timeout" in type(e).__name__.lower() or "timed out" in str(e).lower():
+                        continue
+                    break
+            out_path = Path(req.get("out") or (_state_dir() / f"trace-{int(time.time())}.json"))
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps({"traceEvents": self.trace_events}, ensure_ascii=False)
+            out_path.write_text(payload, encoding="utf-8")
+            ev_count = len(self.trace_events)
+            self.trace_events = []
+            self.tracing = False
+            if self._maybe_idle_stop():
+                self.running = False
+            return {"ok": True, "path": str(out_path), "events": ev_count, "bytes": len(payload.encode("utf-8"))}
+        if cmd == "stop":
+            self.running = False
+            return {"ok": True, "stopping": True}
+        return {"ok": False, "error": f"comando collector desconocido: {cmd}"}
+
+
+def _collector_rpc(info, payload, timeout=15.0):
+    port = int(info["port"])
+    token = info["token"]
+    req = dict(payload)
+    req["token"] = token
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+        buf = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+            if b"\n" in buf:
+                break
+    line = buf.decode("utf-8", errors="replace").splitlines()[0]
+    return json.loads(line)
+
+
+def _collector_try_request(payload, timeout=5.0):
+    info = _read_json(_collector_path(), {})
+    if not info or not info.get("port") or not info.get("token"):
+        return None
+    try:
+        return _collector_rpc(info, payload, timeout=timeout)
+    except Exception:
+        return None
+
+
+def _collector_stop_if_target(tid):
+    info = _read_json(_collector_path(), {})
+    if info and info.get("targetId") == tid:
+        _collector_try_request({"cmd": "stop"}, timeout=2.0)
+
+
+def _ensure_collector(target):
+    info = _read_json(_collector_path(), {})
+    if info and info.get("port") and info.get("token"):
+        try:
+            res = _collector_rpc(info, {"cmd": "ping"}, timeout=1.5)
+            if res.get("ok"):
+                return info
+        except Exception:
+            pass
+    # Spawn detached collector process
+    log_path = _state_dir() / "collector.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_path, "ab") as log_f:
+        subprocess.Popen(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "_collector",
+                "--ws",
+                target["webSocketDebuggerUrl"],
+                "--target-id",
+                page_id(target),
+            ],
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=log_f,
+            env={**os.environ, "HB_CDP": CDP, "HB_STATE": str(_state_dir())},
+        )
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        info = _read_json(_collector_path(), {})
+        if info and info.get("port") and info.get("token"):
+            try:
+                res = _collector_rpc(info, {"cmd": "ping"}, timeout=1.0)
+                if res.get("ok"):
+                    return info
+            except Exception:
+                pass
+        time.sleep(0.05)
+    raise SystemExit("no se pudo iniciar el collector en segundo plano")
+
+
+def _collector_sync_emulation(hold_ops, keep=True):
+    if not keep:
+        _collector_try_request({"cmd": "configure", "emulation": hold_ops, "keep_emulation": False})
+        return
+    ps = pages()
+    _, target = resolve_active(ps)
+    info = _ensure_collector(target)
+    _collector_rpc(info, {
+        "cmd": "configure",
+        "targetId": page_id(target),
+        "ws_url": target["webSocketDebuggerUrl"],
+        "emulation": hold_ops,
+        "keep_emulation": True,
+    })
+
+
+def cmd__collector(args):
+    cp = _collector_path()
+    ws_target = {"webSocketDebuggerUrl": args.ws}
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(8)
+    srv.setblocking(False)
+    srv_port = srv.getsockname()[1]
+
+    with ws_connect(ws_target) as ws:
+        daemon = CollectorDaemon(ws, target_id=args.target_id, ws_url=args.ws)
+
+        def write_meta():
+            _write_json(cp, {
+                "pid": os.getpid(),
+                "port": srv_port,
+                "token": daemon.token,
+                "targetId": daemon.target_id,
+                "ws_url": daemon.ws_url,
+                "net": daemon.net,
+                "console": daemon.console,
+                "bodies": daemon.bodies,
+                "tracing": daemon.tracing,
+                "emulation": bool(daemon.emulation_ops),
+            })
+
+        write_meta()
+        try:
+            while daemon.running:
+                # 1. Drain CDP events
+                for _ in range(50):
+                    try:
+                        raw = daemon.ws.recv(timeout=0.05)
+                        m = json.loads(raw)
+                        if "id" not in m and "method" in m:
+                            daemon.handle_event(m)
+                    except (TimeoutError, IndexError):
+                        break
+                    except Exception as e:
+                        if "timeout" in type(e).__name__.lower() or "timed out" in str(e).lower():
+                            break
+                        daemon.running = False
+                        break
+                if not daemon.running:
+                    break
+                # 2. Accept IPC requests
+                while True:
+                    try:
+                        conn, _ = srv.accept()
+                    except BlockingIOError:
+                        break
+                    with conn:
+                        conn.settimeout(5.0)
+                        data = b""
+                        while b"\n" not in data:
+                            ch = conn.recv(65536)
+                            if not ch:
+                                break
+                            data += ch
+                        if not data:
+                            continue
+                        try:
+                            req = json.loads(data.decode("utf-8", errors="replace").splitlines()[0])
+                            if req.get("token") != daemon.token:
+                                resp = {"ok": False, "error": "unauthorized"}
+                            else:
+                                resp = daemon.handle_ipc(req)
+                                write_meta()
+                        except Exception as e:
+                            resp = {"ok": False, "error": str(e)}
+                        conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+        finally:
+            try:
+                srv.close()
+            except Exception:
+                pass
+            if cp.exists():
+                try:
+                    cur = _read_json(cp, {})
+                    if cur.get("pid") == os.getpid():
+                        cp.unlink()
+                except Exception:
+                    pass
+
+
+def _collector_status():
+    res = _collector_try_request({"cmd": "ping"}, timeout=0.8)
+    return res if isinstance(res, dict) and res.get("ok") else None
+
+
+def cmd_net(args):
+    subcmd = args.net_cmd
+    if subcmd == "start":
+        ps = pages()
+        _, target = resolve_active(ps)
+        if _is_real_runtime():
+            info = _ensure_collector(target)
+            res = _collector_rpc(info, {
+                "cmd": "configure",
+                "targetId": page_id(target),
+                "ws_url": target["webSocketDebuggerUrl"],
+                "net": True,
+                "bodies": _net_bodies_enabled(),
+            })
+            print(json.dumps({"ok": True, "capturing": True, "targetId": page_id(target), "file": str(_net_path()), "bodies": res.get("bodies", False)}, ensure_ascii=False))
+        else:
+            def f(c):
+                c.send("Network.enable")
+                print(json.dumps({"ok": True, "capturing": True, "targetId": page_id(target), "file": str(_net_path()), "bodies": _net_bodies_enabled()}, ensure_ascii=False))
+            with_page(f, use_frame=False)
+        return
+
+    if subcmd == "stop":
+        res = _collector_try_request({"cmd": "configure", "net": False})
+        print(json.dumps({"ok": True, "capturing": False, "stopped_collector": bool(res and res.get("stopping"))}, ensure_ascii=False))
+        return
+
+    if subcmd == "clear":
+        np = _net_path()
+        if np.exists():
+            np.write_text("", encoding="utf-8")
+        _collector_try_request({"cmd": "clear_net"})
+        print(json.dumps({"ok": True, "cleared": True, "file": str(np)}, ensure_ascii=False))
+        return
+
+    if subcmd == "bodies":
+        mode = getattr(args, "mode", None)
+        if mode is None:
+            print(json.dumps({"ok": True, "bodies": _net_bodies_enabled()}, ensure_ascii=False))
+            return
+        val = (mode == "on")
+        _set_net_bodies_enabled(val)
+        _collector_try_request({"cmd": "configure", "bodies": val})
+        print(json.dumps({"ok": True, "bodies": val}, ensure_ascii=False))
+        return
+
+    if subcmd == "body":
+        if not _net_bodies_enabled():
+            print(json.dumps({"ok": False, "requestId": args.request_id, "error": "net bodies desactivado; ejecuta 'hb net bodies on' primero"}, ensure_ascii=False))
+            sys.exit(1)
+        res = _collector_try_request({"cmd": "get_body", "requestId": args.request_id}, timeout=10.0)
+        if res is None:
+            def f(c):
+                try:
+                    r = c.send("Network.getResponseBody", {"requestId": args.request_id})
+                    return {"ok": True, "body": r.get("body", ""), "base64Encoded": bool(r.get("base64Encoded"))}
+                except Exception as e:
+                    return {"ok": False, "error": str(e)}
+            res = with_page(f, use_frame=False)
+        if not res.get("ok"):
+            print(json.dumps({"ok": False, "requestId": args.request_id, "error": res.get("error", "No data found")}, ensure_ascii=False))
+            sys.exit(1)
+        body = str(res.get("body", ""))
+        truncated = len(body) > 8000
+        out = {
+            "ok": True,
+            "requestId": args.request_id,
+            "body": body[:8000],
+            "base64": bool(res.get("base64Encoded")),
+            "truncated": truncated,
+        }
+        print(json.dumps(out, ensure_ascii=False))
+        return
+
+    if subcmd == "list":
+        merged = _merge_net_entries(_read_jsonl(_net_path()), cap=_RING_CAP)
+        total = len(merged)
+        entries = merged
+        if getattr(args, "type", None):
+            want_t = args.type.strip().lower()
+            entries = [e for e in entries if str(e.get("type", "")).lower() == want_t]
+        if getattr(args, "filter", None):
+            q = args.filter.lower()
+            entries = [
+                e for e in entries
+                if q in str(e.get("url", "")).lower()
+                or q in str(e.get("method", "")).lower()
+                or q in str(e.get("type", "")).lower()
+                or q in str(e.get("mime", "")).lower()
+                or q in str(e.get("errorText", "")).lower()
+            ]
+        limit = max(0, int(args.limit))
+        if limit:
+            entries = entries[-limit:]
+        st = _collector_status()
+        print(json.dumps({
+            "count": len(entries),
+            "total": total,
+            "capturing": bool(st and st.get("net")),
+            "bodies": _net_bodies_enabled(),
+            "entries": entries,
+        }, ensure_ascii=False))
+
+
+def cmd_console(args):
+    action = "clear" if args.clear else (args.action or "list")
+    if action == "start":
+        ps = pages()
+        _, target = resolve_active(ps)
+        if _is_real_runtime():
+            info = _ensure_collector(target)
+            _collector_rpc(info, {
+                "cmd": "configure",
+                "targetId": page_id(target),
+                "ws_url": target["webSocketDebuggerUrl"],
+                "console": True,
+            })
+        else:
+            def f(c):
+                c.send("Runtime.enable")
+                c.send("Log.enable")
+            with_page(f, use_frame=False)
+        print(json.dumps({"ok": True, "capturing": True, "targetId": page_id(target), "file": str(_console_path())}, ensure_ascii=False))
+        return
+
+    if action == "stop":
+        res = _collector_try_request({"cmd": "configure", "console": False})
+        print(json.dumps({"ok": True, "capturing": False, "stopped_collector": bool(res and res.get("stopping"))}, ensure_ascii=False))
+        return
+
+    if action == "clear":
+        cp = _console_path()
+        if cp.exists():
+            cp.write_text("", encoding="utf-8")
+        _collector_try_request({"cmd": "clear_console"})
+        print(json.dumps({"ok": True, "cleared": True, "file": str(cp)}, ensure_ascii=False))
+        return
+
+    cp = _console_path()
+    all_entries = _trim_console_entries(_read_jsonl(cp), cap=_RING_CAP)
+    total = len(all_entries)
+    limit = max(0, int(args.limit))
+    entries = all_entries[-limit:] if limit else all_entries
+    st = _collector_status()
+    print(json.dumps({
+        "count": len(entries),
+        "total": total,
+        "capturing": bool(st and st.get("console")),
+        "entries": entries,
+    }, ensure_ascii=False))
+
+
+def _validate_rec_name(name):
+    if not name or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        raise SystemExit(f"nombre de grabacion invalido: {name}")
+    return name
+
+
+def _active_record_name():
+    ap = _record_active_path()
+    if not ap.exists():
+        return None
+    name = ap.read_text(encoding="utf-8").strip()
+    return name or None
+
+
+def _record_extract_summary(output_text, exit_code):
+    summary = {"ok": exit_code == 0}
+    lines = [ln.strip() for ln in (output_text or "").splitlines() if ln.strip()]
+    if not lines:
+        return summary
+    last = lines[-1]
+    try:
+        obj = json.loads(last)
+        if isinstance(obj, dict):
+            if "ok" in obj:
+                summary["ok"] = bool(obj["ok"]) and (exit_code == 0)
+            for k in ("title", "url", "count", "error"):
+                if k in obj and obj[k] is not None:
+                    summary[k] = obj[k]
+            return summary
+    except Exception:
+        pass
+    summary["output"] = last[:200]
+    return summary
+
+
+def cmd_record(args):
+    subcmd = args.record_cmd
+    rdir = _records_dir()
+    rdir.mkdir(parents=True, exist_ok=True)
+    ap = _record_active_path()
+
+    if subcmd == "start":
+        name = _validate_rec_name(args.name or f"rec-{int(time.time())}")
+        ap.write_text(name, encoding="utf-8")
+        rec_file = rdir / f"{name}.jsonl"
+        if not rec_file.exists():
+            rec_file.write_text("", encoding="utf-8")
+        print(json.dumps({"ok": True, "recording": name, "path": str(rec_file)}, ensure_ascii=False))
+        return
+
+    if subcmd == "stop":
+        cur = _active_record_name()
+        if not cur:
+            print(json.dumps({"ok": False, "error": "no hay grabacion activa"}, ensure_ascii=False))
+            sys.exit(1)
+        if args.name and args.name != cur:
+            raise SystemExit(f"grabacion activa es '{cur}', no '{args.name}'")
+        ap.unlink(missing_ok=True)
+        rec_file = rdir / f"{cur}.jsonl"
+        steps = _read_jsonl(rec_file)
+        print(json.dumps({"ok": True, "stopped": cur, "steps": len(steps), "path": str(rec_file)}, ensure_ascii=False))
+        return
+
+    if subcmd == "list":
+        cur = _active_record_name()
+        items = []
+        for p in sorted(rdir.glob("*.jsonl")):
+            steps = _read_jsonl(p)
+            items.append({
+                "name": p.stem,
+                "path": str(p),
+                "steps": len(steps),
+                "active": p.stem == cur,
+                "mtime": int(p.stat().st_mtime),
+            })
+        print(json.dumps({"active": cur, "count": len(items), "records": items}, ensure_ascii=False))
+        return
+
+    if subcmd == "replay":
+        cand = Path(args.target)
+        if cand.is_file():
+            rec_file = cand
+        else:
+            name = args.target[:-6] if args.target.endswith(".jsonl") else args.target
+            _validate_rec_name(name)
+            rec_file = rdir / f"{name}.jsonl"
+        if not rec_file.is_file():
+            raise SystemExit(f"grabacion no encontrada: {args.target}")
+        steps = _read_jsonl(rec_file)
+        plan = [{"step": i + 1, "argv": st.get("argv", [])} for i, st in enumerate(steps) if isinstance(st.get("argv"), list)]
+        if args.dry_run:
+            print(json.dumps({"dry_run": True, "path": str(rec_file), "steps": len(plan), "plan": plan}, ensure_ascii=False))
+            return
+        env = {**os.environ, "HB_CDP": CDP, "HB_STATE": str(_state_dir())}
+        results = []
+        all_ok = True
+        for item in plan:
+            proc = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), *item["argv"]],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            summ = _record_extract_summary(proc.stdout, proc.returncode)
+            results.append({"step": item["step"], "argv": item["argv"], "returncode": proc.returncode, "summary": summ})
+            if proc.returncode != 0:
+                all_ok = False
+                break
+        out = {"ok": all_ok, "path": str(rec_file), "executed": len(results), "total": len(plan), "results": results}
+        print(json.dumps(out, ensure_ascii=False))
+        if not all_ok:
+            sys.exit(1)
+
+
+def cmd_trace(args):
+    action = args.action
+    if action == "start":
+        ps = pages()
+        _, target = resolve_active(ps)
+        if _is_real_runtime():
+            info = _ensure_collector(target)
+            res = _collector_rpc(info, {
+                "cmd": "trace_start",
+                "targetId": page_id(target),
+                "ws_url": target["webSocketDebuggerUrl"],
+                "categories": args.categories,
+            })
+            if not res.get("ok"):
+                print(json.dumps(res, ensure_ascii=False))
+                sys.exit(1)
+            print(json.dumps({"ok": True, "tracing": True, "categories": args.categories, "targetId": page_id(target)}, ensure_ascii=False))
+        else:
+            def f(c):
+                c.send("Tracing.start", {"categories": args.categories})
+                _write_json(_trace_active_path(), {"started_at": int(time.time()), "categories": args.categories})
+                print(json.dumps({"ok": True, "tracing": True, "categories": args.categories, "targetId": page_id(target)}, ensure_ascii=False))
+            with_page(f, use_frame=False)
+        return
+
+    if action == "stop":
+        if _is_real_runtime():
+            res = _collector_try_request({"cmd": "trace_stop", "out": args.out}, timeout=20.0)
+            if not res or not res.get("ok"):
+                print(json.dumps({"ok": False, "error": (res or {}).get("error", "no hay traza activa")}, ensure_ascii=False))
+                sys.exit(1)
+            print(json.dumps(res, ensure_ascii=False))
+        else:
+            def f(c):
+                events = []
+                done = False
+                c._trace_orig_handle = c._handle_event
+
+                def _cap_event(m):
+                    nonlocal done
+                    if m.get("method") == "Tracing.dataCollected":
+                        vals = (m.get("params") or {}).get("value") or []
+                        if isinstance(vals, list):
+                            events.extend(vals)
+                    elif m.get("method") == "Tracing.tracingComplete":
+                        done = True
+                    c._trace_orig_handle(m)
+
+                c._handle_event = _cap_event
+                c.send("Tracing.end")
+                deadline = time.time() + 10.0
+                while not done and time.time() < deadline:
+                    try:
+                        c.drain_events(timeout=0.05)
+                    except Exception:
+                        break
+                out_path = Path(args.out) if args.out else (_state_dir() / f"trace-{int(time.time())}.json")
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                payload = json.dumps({"traceEvents": events}, ensure_ascii=False)
+                out_path.write_text(payload, encoding="utf-8")
+                tp = _trace_active_path()
+                if tp.exists():
+                    tp.unlink()
+                print(json.dumps({"ok": True, "path": str(out_path), "events": len(events), "bytes": len(payload.encode("utf-8"))}, ensure_ascii=False))
+            with_page(f, use_frame=False)
+
+
+def cmd_links(args):
+    snap = load_snap()
+    base_url = snap.get("url", "")
+    base_host = urllib.parse.urlparse(base_url).netloc.lower()
+    raw_links = snap.get("links")
+    if raw_links is None:
+        raw_links = [{"text": e.get("name", ""), "href": e.get("href", "")} for e in snap.get("elements", []) if e.get("tag") == "a" and e.get("href")]
+    seen = set()
+    out = []
+    for item in raw_links:
+        href = str(item.get("href") or "").strip()
+        if not href:
+            continue
+        abs_href = urllib.parse.urljoin(base_url, href) if base_url else href
+        if abs_href in seen:
+            continue
+        if args.same_host and base_host:
+            link_host = urllib.parse.urlparse(abs_href).netloc.lower()
+            if link_host and link_host != base_host:
+                continue
+        seen.add(abs_href)
+        out.append({"text": str(item.get("text") or ""), "href": abs_href})
+    print(json.dumps({"url": base_url, "count": len(out), "same_host": bool(args.same_host), "links": out}, ensure_ascii=False))
+
+
+def cmd_images(args):
+    snap = load_snap()
+    raw_imgs = snap.get("images")
+    if raw_imgs is None:
+        raw_imgs = [
+            {"alt": e.get("name", ""), "src": e.get("src", ""), "w": e.get("w", 0), "h": e.get("h", 0)}
+            for e in snap.get("elements", [])
+            if e.get("tag") == "img"
+        ]
+    imgs = [
+        {"alt": str(i.get("alt") or ""), "src": str(i.get("src") or ""), "w": int(i.get("w") or 0), "h": int(i.get("h") or 0)}
+        for i in raw_imgs
+    ]
+    print(json.dumps({"url": snap.get("url", ""), "count": len(imgs), "images": imgs}, ensure_ascii=False))
+
+
+def cmd_meta(args):
+    if _snap_path().exists():
+        snap = load_snap()
+        if isinstance(snap.get("meta"), dict):
+            m = dict(snap["meta"])
+            m.setdefault("url", snap.get("url", ""))
+            print(json.dumps(m, ensure_ascii=False))
+            return
+        print(json.dumps({
+            "url": snap.get("url", ""),
+            "title": snap.get("title", ""),
+            "description": "",
+            "canonical": "",
+            "lang": "",
+            "og": {},
+        }, ensure_ascii=False))
+        return
+
+    def f(c):
+        s = do_snapshot(c)
+        m = dict(s.get("meta") or {})
+        m.setdefault("url", s.get("url", ""))
+        print(json.dumps(m, ensure_ascii=False))
+    with_page(f)
+
+
+def cmd_attr(args):
+    snap = load_snap()
+    el = find_el(snap, args.ref)
+    attr_json = json.dumps(args.attr)
+    def f(c):
+        find_js = _find_el_js(el)
+        res = c.ev(f"(() => {{ const e = {find_js}; if (!e) return {{found: false}}; const v = e.getAttribute({attr_json}); return {{found: true, present: v !== null, value: v}}; }})()")
+        if not isinstance(res, dict) or not res.get("found"):
+            raise SystemExit(f"elemento no encontrado en DOM para {args.ref}")
+        print(json.dumps({
+            "ref": args.ref,
+            "attr": args.attr,
+            "present": bool(res.get("present")),
+            "value": res.get("value"),
+        }, ensure_ascii=False))
+    with_page(f)
+
+
+class _TeeStream:
+    def __init__(self, orig, buf):
+        self.orig = orig
+        self.buf = buf
+
+    def write(self, s):
+        self.buf.write(s)
+        return self.orig.write(s)
+
+    def flush(self):
+        self.orig.flush()
 
 
 def main():
@@ -1684,10 +3016,10 @@ def main():
     vp = sub.add_parser("viewport"); vp.add_argument("width"); vp.add_argument("height", nargs="?", default=None)
     vp.add_argument("--scale", type=float, default=1.0); vp.add_argument("--mobile", action="store_true")
 
-    nv = sub.add_parser("navigate"); nv.add_argument("url")
+    nv = sub.add_parser("navigate"); nv.add_argument("url"); nv.add_argument("--settle", action="store_true")
     fd = sub.add_parser("find"); fd.add_argument("query")
     js = sub.add_parser("js"); js.add_argument("expr")
-    sc = sub.add_parser("screenshot"); sc.add_argument("--out", default="")
+    sc = sub.add_parser("screenshot"); sc.add_argument("--out", default=""); sc.add_argument("--full", action="store_true")
     sub.add_parser("tabs")
     tb = sub.add_parser("tab"); tb.add_argument("target")
     nt = sub.add_parser("newtab"); nt.add_argument("url", nargs="?", default="about:blank")
@@ -1699,6 +3031,61 @@ def main():
     wt.add_argument("--timeout", type=float, default=15.0)
     wt.add_argument("--any", action="store_true")
     wt.add_argument("--quiet-ms", type=int, default=500)
+
+    pdf_p = sub.add_parser("pdf")
+    pdf_p.add_argument("--out", default="")
+    pdf_p.add_argument("--landscape", action="store_true")
+    pdf_p.add_argument("--no-background", action="store_true")
+    pdf_p.add_argument("--format", default="Letter")
+    pdf_p.add_argument("--scale", type=float, default=1.0)
+    pdf_p.add_argument("--margin-top-mm", type=float, default=None)
+    pdf_p.add_argument("--margin-bottom-mm", type=float, default=None)
+    pdf_p.add_argument("--margin-left-mm", type=float, default=None)
+    pdf_p.add_argument("--margin-right-mm", type=float, default=None)
+
+    em_p = sub.add_parser("emulate")
+    em_p.add_argument("action")
+    em_p.add_argument("rest", nargs=argparse.REMAINDER)
+
+    net_p = sub.add_parser("net")
+    net_sub = net_p.add_subparsers(dest="net_cmd", required=True)
+    net_sub.add_parser("start")
+    net_sub.add_parser("stop")
+    net_ls = net_sub.add_parser("list")
+    net_ls.add_argument("--filter", default="")
+    net_ls.add_argument("--type", default="")
+    net_ls.add_argument("--limit", type=int, default=50)
+    net_sub.add_parser("clear")
+    net_bd_cfg = net_sub.add_parser("bodies")
+    net_bd_cfg.add_argument("mode", nargs="?", choices=["on", "off"], default=None)
+    net_bd = net_sub.add_parser("body")
+    net_bd.add_argument("request_id")
+
+    con_p = sub.add_parser("console")
+    con_p.add_argument("action", nargs="?", choices=["start", "stop", "list", "clear"], default="list")
+    con_p.add_argument("--limit", type=int, default=50)
+    con_p.add_argument("--clear", action="store_true")
+
+    rec_p = sub.add_parser("record")
+    rec_sub = rec_p.add_subparsers(dest="record_cmd", required=True)
+    rec_st = rec_sub.add_parser("start"); rec_st.add_argument("name", nargs="?", default=None)
+    rec_sp = rec_sub.add_parser("stop"); rec_sp.add_argument("name", nargs="?", default=None)
+    rec_sub.add_parser("list")
+    rec_rp = rec_sub.add_parser("replay"); rec_rp.add_argument("target"); rec_rp.add_argument("--dry-run", action="store_true")
+
+    tr_p = sub.add_parser("trace")
+    tr_p.add_argument("action", choices=["start", "stop"])
+    tr_p.add_argument("--categories", default="devtools.timeline")
+    tr_p.add_argument("--out", default="")
+
+    lk_p = sub.add_parser("links"); lk_p.add_argument("--same-host", action="store_true")
+    sub.add_parser("images")
+    sub.add_parser("meta")
+    at_p = sub.add_parser("attr"); at_p.add_argument("ref"); at_p.add_argument("attr")
+
+    col_p = sub.add_parser("_collector")
+    col_p.add_argument("--ws", required=True)
+    col_p.add_argument("--target-id", default="")
 
     args = p.parse_args()
     dispatch = {
@@ -1738,8 +3125,50 @@ def main():
         "newtab": cmd_newtab,
         "closetab": cmd_closetab,
         "wait": cmd_wait,
+        "pdf": cmd_pdf,
+        "emulate": cmd_emulate,
+        "net": cmd_net,
+        "console": cmd_console,
+        "record": cmd_record,
+        "trace": cmd_trace,
+        "links": cmd_links,
+        "images": cmd_images,
+        "meta": cmd_meta,
+        "attr": cmd_attr,
+        "_collector": cmd__collector,
     }
-    dispatch[args.cmd](args)
+
+    rec_name = _active_record_name() if args.cmd not in ("record", "_collector") else None
+    if not rec_name:
+        dispatch[args.cmd](args)
+        return
+
+    t0 = time.monotonic()
+    rec_buf = io.StringIO()
+    orig_stdout = sys.stdout
+    sys.stdout = _TeeStream(orig_stdout, rec_buf)
+    exit_code = 0
+    try:
+        dispatch[args.cmd](args)
+    except SystemExit as e:
+        exit_code = e.code if isinstance(e.code, int) else 1
+        raise
+    except Exception:
+        exit_code = 1
+        raise
+    finally:
+        sys.stdout = orig_stdout
+        ms = int(round((time.monotonic() - t0) * 1000))
+        entry = {
+            "ts": round(time.time(), 3),
+            "argv": list(sys.argv[1:]),
+            "summary": _record_extract_summary(rec_buf.getvalue(), exit_code),
+            "ms": ms,
+        }
+        rec_file = _records_dir() / f"{rec_name}.jsonl"
+        rec_file.parent.mkdir(parents=True, exist_ok=True)
+        with rec_file.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 if __name__ == "__main__":
