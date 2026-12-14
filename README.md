@@ -1,0 +1,83 @@
+# hermes-browser
+
+Deterministic browser driving for AI agents over CDP — the Claude-in-Chrome pattern
+without an extension: the model never writes JavaScript against the page. It receives a
+compact snapshot of interactive elements with stable refs (`e1`, `e2`, …), picks one,
+and a small Python CLI does the trusted clicking/typing for it.
+
+Built for Hermes Agent's persistent headless Chromium, but works with any Chromium-family
+browser exposing a DevTools Protocol endpoint on loopback.
+
+## Why
+
+"Free-form" browser tools make the model write code per turn (`browser_exec`-style):
+powerful, but a weak model spins on selectors, off-screen coordinates and re-waits.
+`hb` removes the model from the DOM loop:
+
+- `snapshot` → `{ref, role, name, href, disabled, checked, value, x, y}` per element
+- `click e12` → scrolls into view, re-measures, dispatches real CDP mouse events, re-snapshots
+- each command is one process call (~0.2–1.5 s), JSON out
+
+Measured on the same hard navigation task (Wikipedia → find "Mosaic" → click):
+free-form harness ~14–77 s depending on model; `hb` click itself is ~1.6 s.
+
+## Quick start
+
+1. Launch a persistent Chromium with CDP on loopback (profile survives restarts):
+
+```bash
+chromium --headless=new --no-sandbox --disable-dev-shm-usage --disable-gpu \
+  --remote-debugging-port=9224 --remote-debugging-address=127.0.0.1 \
+  --user-data-dir=$HOME/.hermes/browser-profile \
+  --window-size=1440,900 about:blank
+```
+
+2. Install the only dependency and try it:
+
+```bash
+pip install websockets
+python3 hb.py navigate https://example.com
+python3 hb.py snapshot
+python3 hb.py find Learn
+python3 hb.py click e1
+```
+
+Environment: `HB_CDP` (default `http://127.0.0.1:9224`), `HB_STATE`
+(default `~/.cache/hermes-browser/<port>/`) holds the last snapshot.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `navigate <url>` | Navigate first tab (creates one if none), waits, snapshots |
+| `snapshot` | Dump elements as refs; focused on `main`/`article`/`#content` when present, max 300 |
+| `find <text>` | Filter last snapshot by name/role |
+| `click <ref>` | Trusted-input click (scrolls + re-measures first), re-snapshots |
+| `type <ref> <text> [--clear]` | Click + `Input.insertText` |
+| `select <ref> <text>` | Combobox: click, type, Enter |
+| `text [--chars N]` | Readable page text (default 6000 chars) |
+| `js <expr>` | Escape hatch: `Runtime.evaluate`, returnByValue |
+| `screenshot [--out PATH]` | PNG of the viewport |
+
+Refs are per snapshot generation: after any navigation, re-run `snapshot` (actions
+auto-snapshot and report the new title/URL).
+
+## Hermes Agent skill
+
+`skill/` contains a ready-to-install Hermes skill (`SKILL.md` wraps the CLI as
+`/opt/data/browser/hb.py` inside the container; adjust the path to your deployment).
+With the skill loaded, the agent drives pages by ref instead of writing per-page code —
+which is what lets a cheap fast model (e.g. `gpt-6-luna` on OpenCode Go) handle browser
+work that previously needed a frontier model.
+
+## Security notes
+
+- CDP on `127.0.0.1` only. The debugging port is unauthenticated local control of the
+  browser — never expose it beyond loopback.
+- Never type passwords with `type`: use a credential vault (`browser_vault` in Hermes)
+  so secrets never enter the conversation. Sessions persist in the Chromium profile.
+- `js` is arbitrary code execution in the page — that's the point, and the risk.
+
+## License
+
+MIT
