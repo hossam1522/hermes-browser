@@ -111,7 +111,7 @@ Environment: `HB_CDP` (default `http://127.0.0.1:9224`), `HB_STATE`
 | `perf` | `Performance.getMetrics` + `performance.getEntriesByType('navigation')[0]` summary |
 | `sw` | Best-effort `navigator.serviceWorker.getRegistrations()` summary `[{scope, state, ...}]` |
 | `permission <name> <grant\|deny\|prompt\|reset>` | Manage origin permissions (`Browser.setPermission`/`grantPermissions`); validates known names, soft-fails unknown |
-| `batch [<file.json>\|-\|--from-record <name>] [--steps JSON] [--dry-run] [--timeout S]` | Execute up to 50 steps in-process in ONE call with symbolic `@refs`, `$prev` vars, and step asserts; prints `{ok, steps, failed_step, [reason,] title, url}` |
+| `batch [<file.json>\|-\|--from-record <name>] [--steps JSON] [--dry-run] [--heal] [--timeout S]` | Execute up to 50 steps in-process in ONE call with fuzzy symbolic `@refs`, `--heal` retry, `$prev` vars, and summary/page asserts; prints `{ok, steps, failed_step, [reason,] title, url}` |
 | `route "<task description>"` | Deterministic classifier recommending `hb`, `harness`, or `either` with scores, reasons, and hint |
 
 Refs are per snapshot generation: after any navigation or frame switch, re-run `snapshot`
@@ -200,21 +200,33 @@ and counts as ONE `{cmd: "batch", steps: n}` entry when `record` is active.
   (`reason: "batch-entry-not-expandable"`) if the recording contains a `batch` entry, because
   `record` only logs the batch summary/step count and cannot reconstruct inner steps (use the
   original plan file instead).
-- **Symbolic refs (`@<text>` and `@<text>#<rolehint>`):** Inside `batch` (and `record replay`),
+- **Symbolic refs (`@<text>` and `@<text>#<rolehint>`), fuzzy resolution & `--heal`:** Inside `batch` (and `record replay`),
   any ref-position argument starting with `@` resolves per-step at execution time against the
-  **latest** `snapshot.json` (case-insensitive; visible elements first, exact `name` match before
-  substring match, with fallback to `label`/`placeholder`/`id`/`name_attr`). Optional `#<rolehint>`
-  filters by role/tag/type (`#button`, `#link`, `#input`, `#textbox`, `#checkbox`, `#select`, etc.).
-  Prefix with `@@` to escape to a literal `@` (`@@literal` → `@literal`). If no element matches,
-  the step fails with `{error: "symbolic ref not found: @X", candidates: [...]}`.
+  **latest** `snapshot.json` (visible elements first, with fallback to `label`/`placeholder`/`id`/`name_attr`).
+  Optional `#<rolehint>` filters by role/tag/type (`#button`, `#link`, `#input`, `#textbox`, `#checkbox`, `#select`, etc.).
+  Prefix with `@@` to escape to a literal `@` (`@@literal` → `@literal`).
+  Resolution order:
+
+  | Tier | `resolved.meta` | Match rule |
+  |---|---|---|
+  | 1 | `exact` | Exact case-sensitive `name` match |
+  | 2 | `ci` | Case-insensitive exact `name` match |
+  | 3 | `substring` | Case-insensitive substring in `name` (or `label`/`placeholder`/`id`/`name_attr`) |
+  | 4 | `fuzzy` | Normalized match (lowercase; strip accents, spaces, and punctuation) |
+  | 5 | `fuzzy-role-relaxed` | Role hint `#role` found nothing, but unfiltered lookup matched a unique candidate |
+
+  Every resolved step summary records `"resolved": {"arg": "@UserName", "meta": "...", "ref": "e2", "name": "Username"}`.
+  When no element matches, the step fails with `suggestions: [{name, role, score}]` (top-3 by `difflib.SequenceMatcher` ratio on normalized names) alongside `candidates`.
+  Pass `batch --heal` to retry a step **once** when it fails **only** due to `@ref` resolution: if the top candidate has `score >= 0.72` and beats the second-best element by `margin >= 0.08`, `--heal` retries with that ref and records `"healed": {"from": "@Usrename", "to_ref": "e2", "score": 0.875}` in the step summary. Ambiguous ties (`margin < 0.08`), low scores (`< 0.72`), and non-ref failures (asserts, timeouts, CDP errors) never heal and fail as usual.
 - **Previous-step variable substitution (`$prev.<key>` and `$<n>.<key>`):** Arguments in `batch`
   can reference fields from the previous step's summary (`$prev.url`, `$prev.title`) or a 1-based
   prior step (`$1.url`), with dotted key traversal and `$$` escape to literal `$`. Unresolved
   references fail the step loudly.
-- **Step assertions (`assert_url_contains`, `assert_text`, `assert_ok`):** Optional fields on any
-  `batch` step object:
+- **Step assertions — summary (`assert_text`) vs live page (`assert_page_contains`, `assert_page_not_contains`, `assert_title_contains`):** Optional fields on any `batch` step object:
   - `"assert_url_contains": "<substr>"` — verifies the step's URL (or latest batch/snapshot URL) contains `<substr>`.
-  - `"assert_text": "<substr>"` — verifies `<substr>` appears in the step's `summary` (`text`, `title`, `h1`, `output`, `result`, `name`).
+  - `"assert_text": "<substr>"` — **cheap summary check**: searches only the step's `summary` (`text`, `title`, `h1`, `output`, `result`, `name`). Fast and zero extra CDP calls, so use it on `text`/`snapshot` steps whose summary already holds the target string; it will fail on steps like `wait` whose summary does not echo page body text.
+  - `"assert_page_contains": "<substr>"` / `"assert_page_not_contains": "<substr>"` — **ground-truth page check**: evaluates `document.body.innerText` via live CDP `Runtime.evaluate` after the step (independent of the step summary; ideal after `navigate`, `click`, `wait`, or `snapshot`). On failure, reports `assert failed: page does not contain '...'` (needle truncated to 80 chars).
+  - `"assert_title_contains": "<substr>"` — **ground-truth title check**: evaluates `document.title` via live CDP `Runtime.evaluate` after the step.
   - `"assert_ok": true|false` — verifies command success; `assert_ok: false` inverts (expects the command to fail).
   - On assertion failure, the envelope returns `ok: false`, `failed_step`, `reason: "assert failed: ..."`, exits `1`, and stops execution unless `"continue_on_error": true` is set on that step.
 

@@ -7,6 +7,7 @@ State: snapshot json in HB_STATE env (default ~/.cache/hermes-browser/<port>/).
 """
 import argparse, base64, contextlib, io, json, os, re, secrets, shlex, socket, subprocess, sys, time, unicodedata, urllib.parse, urllib.request
 from collections import deque
+from difflib import SequenceMatcher
 from pathlib import Path
 
 CDP = os.environ.get("HB_CDP", "http://127.0.0.1:9224").rstrip("/")
@@ -4401,15 +4402,72 @@ def _snap_candidate_names(snap, role_hint=None, limit=10):
     return collect(els)
 
 
-def _resolve_symbolic_ref(spec, snap):
-    """Resolve '@text' / '@text#rolehint' against snapshot elements, or unescape '@@literal'."""
-    if not isinstance(spec, str):
-        return True, spec, None
-    if spec.startswith("@@"):
-        return True, "@" + spec[2:], None
-    if not spec.startswith("@"):
-        return True, spec, None
+_FUZZY_THRESHOLD = 0.72
+_HEAL_MARGIN = 0.08
+_ASSERT_NEEDLE_CAP = 80
 
+
+def _norm_ref_text(text):
+    """Lowercase and strip accents, whitespace, and punctuation for fuzzy matching."""
+    if not isinstance(text, str):
+        return ""
+    norm = unicodedata.normalize("NFKD", text)
+    stripped = "".join(ch for ch in norm if not unicodedata.combining(ch))
+    return "".join(ch.lower() for ch in stripped if ch.isalnum())
+
+
+def _el_display_name(el):
+    for k in ("name", "label", "placeholder", "id", "name_attr"):
+        v = (el.get(k) or "").strip()
+        if v:
+            return v
+    return ""
+
+
+def _fuzzy_score(norm_query, el):
+    """Return normalized SequenceMatcher ratio in [0.0, 1.0] against element name/fallback."""
+    if not norm_query:
+        return 0.0
+    disp = _el_display_name(el)
+    norm_disp = _norm_ref_text(disp)
+    if not norm_disp:
+        return 0.0
+    return SequenceMatcher(None, norm_query, norm_disp).ratio()
+
+
+def _snap_suggestions(snap, text_query, role_hint=None, limit=3):
+    """Return top-N [{name, role, score}] suggestions sorted by fuzzy similarity."""
+    if not isinstance(snap, dict) or not isinstance(snap.get("elements"), list):
+        return []
+    norm_query = _norm_ref_text(text_query)
+    scored = []
+    for idx, el in enumerate(snap["elements"]):
+        if not isinstance(el, dict):
+            continue
+        disp = _el_display_name(el)
+        if not disp:
+            continue
+        score = _fuzzy_score(norm_query, el)
+        role_miss = 0 if (not role_hint or _el_matches_role(el, role_hint)) else 1
+        vis_rank = 0 if el.get("visible", True) else 1
+        scored.append((score, role_miss, vis_rank, idx, disp, el))
+    scored.sort(key=lambda t: (-t[0], t[1], t[2], t[3]))
+    out = []
+    seen = set()
+    for score, _rm, _vr, _idx, disp, el in scored:
+        role = (el.get("role") or el.get("tag") or "").strip()
+        key = (disp, role)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"name": disp, "role": role, "score": round(score, 3)})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _parse_symbolic_spec(spec):
+    """Parse '@text[#rolehint]' into (text_query, role_hint)."""
     raw_body = spec[1:]
     role_hint = None
     text_query = raw_body
@@ -4418,55 +4476,184 @@ def _resolve_symbolic_ref(spec, snap):
         if right and _ROLE_HINT_RE.match(right):
             text_query = left
             role_hint = right.lower()
+    return text_query, role_hint
 
-    needle = text_query.strip().lower()
+
+def _match_symbolic_tier(el, raw_query, needle, norm_needle):
+    """Return (tier, meta) if `el` matches deterministically, else None."""
+    raw_name = (el.get("name") or "").strip()
+    name_val = raw_name.lower()
+    norm_name = _norm_ref_text(raw_name)
+    raw_alts = [
+        (el.get(k) or "").strip()
+        for k in ("label", "placeholder", "id", "name_attr")
+        if (el.get(k) or "").strip()
+    ]
+    alt_vals = [a.lower() for a in raw_alts]
+    norm_alts = [_norm_ref_text(a) for a in raw_alts]
+
+    if raw_name == raw_query:
+        return 0, "exact"
+    if name_val == needle:
+        return 1, "ci"
+    if needle in name_val:
+        return 2, "substring"
+    if any(a == raw_query for a in raw_alts):
+        return 3, "exact"
+    if any(a == needle for a in alt_vals):
+        return 4, "ci"
+    if any(needle in a for a in alt_vals):
+        return 5, "substring"
+    if norm_needle and norm_name == norm_needle:
+        return 6, "fuzzy"
+    if norm_needle and norm_name and norm_needle in norm_name:
+        return 7, "fuzzy"
+    if norm_needle and any(na == norm_needle for na in norm_alts if na):
+        return 8, "fuzzy"
+    if norm_needle and any(norm_needle in na for na in norm_alts if na):
+        return 9, "fuzzy"
+    return None
+
+
+def _resolve_symbolic_ref_detail(spec, snap):
+    """Resolve '@text' / '@text#rolehint' with metadata, or return error + suggestions."""
+    if not isinstance(spec, str):
+        return True, spec, None, None
+    if spec.startswith("@@"):
+        return True, "@" + spec[2:], None, None
+    if not spec.startswith("@"):
+        return True, spec, None, None
+
+    text_query, role_hint = _parse_symbolic_spec(spec)
+    raw_query = text_query.strip()
+    needle = raw_query.lower()
+    norm_needle = _norm_ref_text(raw_query)
+
     if not needle:
         return False, None, {
             "error": f"symbolic ref not found: {spec}",
             "candidates": _snap_candidate_names(snap, role_hint),
-        }
+            "suggestions": _snap_suggestions(snap, raw_query, role_hint),
+        }, None
 
     if not isinstance(snap, dict) or not isinstance(snap.get("elements"), list):
-        return False, None, {"error": f"symbolic ref not found: {spec}", "candidates": []}
+        return False, None, {"error": f"symbolic ref not found: {spec}", "candidates": [], "suggestions": []}, None
 
     matches = []
     for idx, el in enumerate(snap["elements"]):
+        if not isinstance(el, dict):
+            continue
         if role_hint and not _el_matches_role(el, role_hint):
             continue
-        name_val = (el.get("name") or "").strip().lower()
-        alt_vals = [
-            (el.get(k) or "").strip().lower()
-            for k in ("label", "placeholder", "id", "name_attr")
-            if (el.get(k) or "").strip()
-        ]
-        if name_val == needle:
-            tier = 0
-        elif needle in name_val:
-            tier = 1
-        elif any(a == needle for a in alt_vals):
-            tier = 2
-        elif any(needle in a for a in alt_vals):
-            tier = 3
-        else:
+        hit = _match_symbolic_tier(el, raw_query, needle, norm_needle)
+        if hit is None:
             continue
+        tier, meta = hit
         vis_rank = 0 if el.get("visible", True) else 1
-        matches.append((vis_rank, tier, idx, el))
+        matches.append((vis_rank, tier, idx, el, meta))
+
+    if not matches and role_hint:
+        unfiltered = []
+        for idx, el in enumerate(snap["elements"]):
+            if not isinstance(el, dict):
+                continue
+            hit = _match_symbolic_tier(el, raw_query, needle, norm_needle)
+            if hit is None:
+                continue
+            tier, _meta = hit
+            vis_rank = 0 if el.get("visible", True) else 1
+            unfiltered.append((vis_rank, tier, idx, el, "fuzzy-role-relaxed"))
+        if unfiltered:
+            unfiltered.sort(key=lambda t: (t[0], t[1], t[2]))
+            best_key = (unfiltered[0][0], unfiltered[0][1])
+            top_tier = [t for t in unfiltered if (t[0], t[1]) == best_key]
+            if len(top_tier) == 1:
+                matches = top_tier
 
     if not matches:
         return False, None, {
             "error": f"symbolic ref not found: {spec}",
             "candidates": _snap_candidate_names(snap, role_hint),
-        }
+            "suggestions": _snap_suggestions(snap, raw_query, role_hint),
+        }, None
 
     matches.sort(key=lambda t: (t[0], t[1], t[2]))
     best_el = matches[0][3]
+    best_meta = matches[0][4]
     ref_val = best_el.get("ref")
     if not ref_val:
         return False, None, {
             "error": f"symbolic ref not found: {spec}",
             "candidates": _snap_candidate_names(snap, role_hint),
-        }
-    return True, ref_val, None
+            "suggestions": _snap_suggestions(snap, raw_query, role_hint),
+        }, None
+    resolved_info = {
+        "arg": spec,
+        "meta": best_meta,
+        "ref": ref_val,
+        "name": _el_display_name(best_el),
+    }
+    return True, ref_val, None, resolved_info
+
+
+def _resolve_symbolic_ref(spec, snap):
+    """Resolve '@text' / '@text#rolehint' against snapshot elements, or unescape '@@literal'."""
+    ok, ref_val, err, _info = _resolve_symbolic_ref_detail(spec, snap)
+    return ok, ref_val, err
+
+
+def _heal_symbolic_ref(spec, snap):
+    """Attempt unique-top fuzzy heal (score >= 0.72, margin >= 0.08 over second) for an unresolved @ref."""
+    if not isinstance(spec, str) or not spec.startswith("@") or spec.startswith("@@"):
+        return False, None, None
+    if not isinstance(snap, dict) or not isinstance(snap.get("elements"), list):
+        return False, None, None
+
+    text_query, role_hint = _parse_symbolic_spec(spec)
+    norm_query = _norm_ref_text(text_query.strip())
+    if not norm_query:
+        return False, None, None
+
+    def _pick_from(pool):
+        scored = []
+        for idx, el in enumerate(pool):
+            if not isinstance(el, dict) or not el.get("ref"):
+                continue
+            sc = _fuzzy_score(norm_query, el)
+            if sc >= _FUZZY_THRESHOLD:
+                scored.append((sc, 0 if el.get("visible", True) else 1, idx, el))
+        if not scored:
+            return None
+        # Prefer visible candidates if any visible element meets the threshold.
+        vis_scored = [t for t in scored if t[1] == 0]
+        active = vis_scored if vis_scored else scored
+        active.sort(key=lambda t: (-t[0], t[1], t[2]))
+        top_score, _, _, top_el = active[0]
+        if len(active) > 1 and (top_score - active[1][0]) < _HEAL_MARGIN:
+            return None
+        return top_el["ref"], round(top_score, 3)
+
+    els = snap["elements"]
+    picked = None
+    if role_hint:
+        role_els = [e for e in els if isinstance(e, dict) and _el_matches_role(e, role_hint)]
+        picked = _pick_from(role_els)
+        if picked is None:
+            # Role-hint mismatch fallback: only heal if unfiltered pool has no role-filtered >= threshold hit
+            # and unfiltered pool has a unique clear winner.
+            has_role_hit = any(
+                _fuzzy_score(norm_query, e) >= _FUZZY_THRESHOLD
+                for e in role_els
+            )
+            if not has_role_hit:
+                picked = _pick_from(els)
+    else:
+        picked = _pick_from(els)
+
+    if picked is None:
+        return False, None, None
+    to_ref, score = picked
+    return True, to_ref, {"from": spec, "to_ref": to_ref, "score": score}
 
 
 def _ref_attrs_for_parsed(parsed):
@@ -4484,8 +4671,8 @@ def _ref_attrs_for_parsed(parsed):
     return []
 
 
-def _resolve_parsed_symbolic_refs(parsed, arg_list=None):
-    """Resolve symbolic @refs on `parsed` (and optionally `arg_list`) against latest snapshot.json."""
+def _resolve_parsed_symbolic_refs_detail(parsed, arg_list=None):
+    """Resolve symbolic @refs on `parsed` and return (err, first_resolved_info)."""
     ref_attrs = _ref_attrs_for_parsed(parsed)
     needs_snap = any(
         isinstance(getattr(parsed, attr, None), str)
@@ -4494,14 +4681,17 @@ def _resolve_parsed_symbolic_refs(parsed, arg_list=None):
         for attr in ref_attrs
     )
     snap = _read_json(_snap_path(), {}) if needs_snap else None
+    first_resolved = None
 
     for attr in ref_attrs:
         val = getattr(parsed, attr, None)
         if not isinstance(val, str) or not val.startswith("@"):
             continue
-        ok, resolved, err = _resolve_symbolic_ref(val, snap)
+        ok, resolved, err, rinfo = _resolve_symbolic_ref_detail(val, snap)
         if not ok:
-            return err
+            return err, first_resolved
+        if first_resolved is None and rinfo is not None:
+            first_resolved = rinfo
         setattr(parsed, attr, resolved)
         if arg_list is not None:
             for i, raw_a in enumerate(arg_list):
@@ -4516,7 +4706,49 @@ def _resolve_parsed_symbolic_refs(parsed, arg_list=None):
             continue
         if isinstance(v, str) and v.startswith("@@"):
             setattr(parsed, k, "@" + v[2:])
-    return None
+    return None, first_resolved
+
+
+def _resolve_parsed_symbolic_refs(parsed, arg_list=None):
+    """Resolve symbolic @refs on `parsed` (and optionally `arg_list`) against latest snapshot.json."""
+    err, _info = _resolve_parsed_symbolic_refs_detail(parsed, arg_list=arg_list)
+    return err
+
+
+def _heal_parsed_symbolic_refs(parsed):
+    """Try healing unresolved @refs on a cloned Namespace; return (ok, healed_info, resolved_info)."""
+    ref_attrs = _ref_attrs_for_parsed(parsed)
+    snap = _read_json(_snap_path(), {})
+    healed_info = None
+    resolved_info = None
+
+    for attr in ref_attrs:
+        val = getattr(parsed, attr, None)
+        if not isinstance(val, str) or not val.startswith("@"):
+            continue
+        ok, resolved, _err, rinfo = _resolve_symbolic_ref_detail(val, snap)
+        if ok:
+            setattr(parsed, attr, resolved)
+            if resolved_info is None and rinfo is not None:
+                resolved_info = rinfo
+            continue
+        hok, healed_ref, hinfo = _heal_symbolic_ref(val, snap)
+        if not hok:
+            return False, None, None
+        setattr(parsed, attr, healed_ref)
+        if healed_info is None:
+            healed_info = hinfo
+
+    if healed_info is None:
+        return False, None, None
+
+    ref_attr_set = set(ref_attrs)
+    for k, v in vars(parsed).items():
+        if k in ref_attr_set or k == "cmd":
+            continue
+        if isinstance(v, str) and v.startswith("@@"):
+            setattr(parsed, k, "@" + v[2:])
+    return True, healed_info, resolved_info
 
 
 def _batch_subst_vars(step_args, results):
@@ -4741,6 +4973,15 @@ def _batch_parse_steps(raw_steps, parser, sub):
         assert_text = item.get("assert_text")
         if assert_text is not None and not isinstance(assert_text, str):
             _batch_err(f"paso {idx} ({cmd}) 'assert_text' debe ser string", step=idx, cmd=cmd)
+        assert_page_contains = item.get("assert_page_contains")
+        if assert_page_contains is not None and not isinstance(assert_page_contains, str):
+            _batch_err(f"paso {idx} ({cmd}) 'assert_page_contains' debe ser string", step=idx, cmd=cmd)
+        assert_page_not_contains = item.get("assert_page_not_contains")
+        if assert_page_not_contains is not None and not isinstance(assert_page_not_contains, str):
+            _batch_err(f"paso {idx} ({cmd}) 'assert_page_not_contains' debe ser string", step=idx, cmd=cmd)
+        assert_title_contains = item.get("assert_title_contains")
+        if assert_title_contains is not None and not isinstance(assert_title_contains, str):
+            _batch_err(f"paso {idx} ({cmd}) 'assert_title_contains' debe ser string", step=idx, cmd=cmd)
         assert_ok = item.get("assert_ok")
         if assert_ok is not None and not isinstance(assert_ok, bool):
             _batch_err(f"paso {idx} ({cmd}) 'assert_ok' debe ser boolean", step=idx, cmd=cmd)
@@ -4762,6 +5003,9 @@ def _batch_parse_steps(raw_steps, parser, sub):
             "continue_on_error": bool(item.get("continue_on_error", False)),
             "assert_url_contains": assert_url,
             "assert_text": assert_text,
+            "assert_page_contains": assert_page_contains,
+            "assert_page_not_contains": assert_page_not_contains,
+            "assert_title_contains": assert_title_contains,
             "assert_ok": assert_ok,
         })
 
@@ -4773,8 +5017,8 @@ def _batch_cap_summary(summary, limit=_BATCH_SUMMARY_CAP):
     if len(s) <= limit:
         return summary
 
-    # First trim list fields (e.g. matches, candidates) while preserving ok/count.
-    for list_key in ("matches", "items", "in_view_refs", "dialogs", "names", "candidates"):
+    # First trim list fields (e.g. matches, candidates, suggestions) while preserving ok/count.
+    for list_key in ("matches", "items", "in_view_refs", "dialogs", "names", "candidates", "suggestions"):
         val = summary.get(list_key)
         while isinstance(val, list) and len(val) > 1 and len(json.dumps(summary, ensure_ascii=False)) > limit:
             val.pop()
@@ -4794,8 +5038,11 @@ def _batch_cap_summary(summary, limit=_BATCH_SUMMARY_CAP):
         new_len = max(16, len(cur) - excess - 6)
         summary[k] = cur[:new_len] + "..."
 
-    # Last resort: drop secondary keys while keeping ok/error/title/url/count.
-    keep = {"ok", "error", "reason", "candidates", "title", "url", "count", "filled", "clicked", "text", "output"}
+    # Last resort: drop secondary keys while keeping ok/error/title/url/count/ref metadata.
+    keep = {
+        "ok", "error", "reason", "candidates", "suggestions", "resolved", "healed",
+        "title", "url", "count", "filled", "clicked", "text", "output",
+    }
     for k in [key for key in list(summary.keys()) if key not in keep]:
         if len(json.dumps(summary, ensure_ascii=False)) <= limit:
             break
@@ -4830,7 +5077,7 @@ def _batch_extract_summary(cmd, stdout_text, stderr_text, step_code, step_exc):
                 if compact_d:
                     summary[k] = compact_d
             elif isinstance(v, list):
-                if k in ("matches", "dialogs", "in_view_refs", "names", "candidates"):
+                if k in ("matches", "dialogs", "in_view_refs", "names", "candidates", "suggestions"):
                     summary[k] = v[:10] if k == "candidates" else v[:5]
                 else:
                     summary[f"{k}_count"] = len(v)
@@ -4863,11 +5110,37 @@ def _batch_extract_summary(cmd, stdout_text, stderr_text, step_code, step_exc):
     return _batch_cap_summary(summary)
 
 
+def _trunc_needle(needle, limit=_ASSERT_NEEDLE_CAP):
+    s = str(needle)
+    if len(s) <= limit:
+        return s
+    return s[:limit - 3] + "..."
+
+
+def _batch_eval_live_page(need_text, need_title):
+    """Evaluate document.body.innerText and/or document.title via live CDP Runtime.evaluate."""
+    out = {"text": "", "title": ""}
+
+    def f(c):
+        if need_text:
+            val = c.ev("(document.body && document.body.innerText) || ''")
+            out["text"] = "" if val is None else str(val)
+        if need_title:
+            tval = c.ev("document.title || ''")
+            out["title"] = "" if tval is None else str(tval)
+
+    with_page(f)
+    return out["text"], out["title"]
+
+
 def _batch_eval_asserts(st, summary, raw_step_ok, last_url):
     """Evaluate step assertions; return (final_ok, assert_reason_or_none)."""
     assert_ok = st.get("assert_ok")
     assert_url = st.get("assert_url_contains")
     assert_text = st.get("assert_text")
+    assert_page_contains = st.get("assert_page_contains")
+    assert_page_not_contains = st.get("assert_page_not_contains")
+    assert_title_contains = st.get("assert_title_contains")
 
     if assert_ok is False:
         if raw_step_ok:
@@ -4899,6 +5172,23 @@ def _batch_eval_asserts(st, summary, raw_step_ok, last_url):
                 hay_parts.append(str(tv))
         if not any(assert_text in part for part in hay_parts):
             return False, f"assert failed: text '{assert_text}' not found in summary"
+
+    need_text = (assert_page_contains is not None) or (assert_page_not_contains is not None)
+    need_title = assert_title_contains is not None
+    if need_text or need_title:
+        try:
+            page_text, page_title = _batch_eval_live_page(need_text, need_title)
+        except SystemExit as e:
+            return False, f"assert failed: could not evaluate page ({e})"
+        except Exception as e:
+            return False, f"assert failed: could not evaluate page ({e})"
+
+        if assert_page_contains is not None and assert_page_contains not in page_text:
+            return False, f"assert failed: page does not contain '{_trunc_needle(assert_page_contains)}'"
+        if assert_page_not_contains is not None and assert_page_not_contains in page_text:
+            return False, f"assert failed: page contains '{_trunc_needle(assert_page_not_contains)}'"
+        if assert_title_contains is not None and assert_title_contains not in page_title:
+            return False, f"assert failed: title '{page_title}' does not contain '{_trunc_needle(assert_title_contains)}'"
 
     return effective_ok, None
 
@@ -4949,6 +5239,12 @@ def cmd_batch(args):
                 item["assert_url_contains"] = st["assert_url_contains"]
             if st["assert_text"] is not None:
                 item["assert_text"] = st["assert_text"]
+            if st["assert_page_contains"] is not None:
+                item["assert_page_contains"] = st["assert_page_contains"]
+            if st["assert_page_not_contains"] is not None:
+                item["assert_page_not_contains"] = st["assert_page_not_contains"]
+            if st["assert_title_contains"] is not None:
+                item["assert_title_contains"] = st["assert_title_contains"]
             if st["assert_ok"] is not None:
                 item["assert_ok"] = st["assert_ok"]
             plan.append(item)
@@ -4956,6 +5252,7 @@ def cmd_batch(args):
             "ok": True,
             "dry_run": True,
             **({"from_record": from_record_path} if from_record_path is not None else {}),
+            **({"heal": True} if getattr(args, "heal", False) else {}),
             "count": len(plan),
             "timeout": args.timeout,
             "steps": plan,
@@ -5004,8 +5301,19 @@ def cmd_batch(args):
             else:
                 step_parsed = argparse.Namespace(**vars(st["parsed"]))
 
+        resolved_info = None
+        healed_info = None
         if pre_err is None:
-            pre_err = _resolve_parsed_symbolic_refs(step_parsed)
+            orig_parsed = argparse.Namespace(**vars(step_parsed))
+            pre_err, resolved_info = _resolve_parsed_symbolic_refs_detail(step_parsed)
+            if pre_err is not None and getattr(args, "heal", False):
+                heal_parsed = argparse.Namespace(**vars(orig_parsed))
+                hok, hinfo, hrinfo = _heal_parsed_symbolic_refs(heal_parsed)
+                if hok:
+                    step_parsed = heal_parsed
+                    pre_err = None
+                    healed_info = hinfo
+                    resolved_info = hrinfo
 
         if pre_err is not None:
             step_ms = int(round((time.monotonic() - t_step) * 1000))
@@ -5039,6 +5347,12 @@ def cmd_batch(args):
                 step_code,
                 step_exc,
             )
+            if resolved_info is not None:
+                summary["resolved"] = resolved_info
+            if healed_info is not None:
+                summary["healed"] = healed_info
+            if resolved_info is not None or healed_info is not None:
+                summary = _batch_cap_summary(summary)
             raw_step_ok = bool(summary.get("ok", False)) and (step_code == 0)
 
         if isinstance(summary.get("title"), str):
@@ -5329,6 +5643,7 @@ def _build_parser():
     bt_p.add_argument("--steps", default=None)
     bt_p.add_argument("--from-record", dest="from_record", default=None)
     bt_p.add_argument("--dry-run", action="store_true")
+    bt_p.add_argument("--heal", action="store_true")
     bt_p.add_argument("--timeout", type=float, default=120.0)
 
     rt_p = sub.add_parser("route")

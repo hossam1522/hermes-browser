@@ -82,7 +82,7 @@ docker exec hermes python3 /opt/data/browser/hb.py touchscreen <on|off|status> |
 docker exec hermes python3 /opt/data/browser/hb.py printmedia <screen|print|clear|status> | throttle <none|slow4g|cpu4x|clear|status>
 docker exec hermes python3 /opt/data/browser/hb.py ax [--root <ref>] | axfind <text>
 docker exec hermes python3 /opt/data/browser/hb.py cache clear | perf | sw | permission <name> <grant|deny|prompt|reset>
-docker exec hermes python3 /opt/data/browser/hb.py batch <file.json|-|--from-record <name>> [--steps '<json>'] [--dry-run] [--timeout 120]
+docker exec hermes python3 /opt/data/browser/hb.py batch <file.json|-|--from-record <name>> [--steps '<json>'] [--dry-run] [--heal] [--timeout 120]
 docker exec hermes python3 /opt/data/browser/hb.py route "<descripcion de tarea>"
 ```
 
@@ -90,10 +90,10 @@ docker exec hermes python3 /opt/data/browser/hb.py route "<descripcion de tarea>
 
 **Regla:** si el modelo es barato/rápido/gratuito **O** la tarea es un formulario, login o flujo repetitivo (clics por texto, checkboxes, dropdowns, esperas):
 
-1. **Redacta el plan JSON una sola vez** usando **refs simbólicas** (`@Texto`, `@Texto#rol`, p. ej. `@Username`, `@Password`, `@Login#button`) y **asserts por paso** (`assert_url_contains`, `assert_text`, `assert_ok`), además de `$prev.<key>` / `$<n>.<key>` si un paso reutiliza la salida del anterior.
+1. **Redacta el plan JSON una sola vez** usando **refs simbólicas** (`@Texto`, `@Texto#rol`, p. ej. `@Username`, `@Password`, `@Login#button`) y **asserts por paso** (`assert_url_contains`, `assert_page_contains`, `assert_page_not_contains`, `assert_title_contains`, `assert_text`, `assert_ok`), además de `$prev.<key>` / `$<n>.<key>` si un paso reutiliza la salida del anterior.
 2. **Guárdalo con `write_file`** en `plan.json` (o pásalo por stdin / `--steps`).
-3. **Ejecuta UNA sola llamada a terminal:** `python3 /opt/data/browser/hb.py batch plan.json` (o `hb batch --from-record <grabacion>` si el flujo ya se grabó paso a paso).
-4. **Lee el sobre JSON** `{ok, steps, failed_step, reason, title, url}`: si `ok` es `false`, **corrige únicamente el paso `failed_step`** y vuelve a ejecutar `batch` (no caigas en bucles de JS paso a paso).
+3. **Ejecuta UNA sola llamada a terminal:** `python3 /opt/data/browser/hb.py batch plan.json` (añade `--heal` para auto-reparar typos únicos en `@ref`, o usa `hb batch --from-record <grabacion>` si el flujo ya se grabó paso a paso).
+4. **Lee el sobre JSON** `{ok, steps, failed_step, reason, title, url}`: si `ok` es `false`, revisa `suggestions` en el paso `failed_step`, **corrige únicamente ese paso** y vuelve a ejecutar `batch` (no caigas en bucles de JS paso a paso).
 
 Ejemplo completo de login con `@refs` simbólicas y `assert_*` (`plan.json`):
 
@@ -151,11 +151,15 @@ Ejemplo completo de login con `@refs` simbólicas y `assert_*` (`plan.json`):
     - Prefiere `ax` / `axfind "Texto"` para leer jerarquía semántica (roles, nombres, `children_refs`, tope 400); prefiere `snapshot` para obtener refs `e1..eN` clicables.
 14. **Rendimiento, caché, SW y permisos:**
     - `perf` devuelve métricas CDP + tiempos de navegación (`domContentLoaded`, `loadEvent`); `cache clear` limpia caché de navegador + CacheStorage; `sw` lista service workers; `permission geolocation deny` → `permission geolocation reset` al acabar.
-15. **batch avanzado (refs simbólicas, asserts, `$prev` y `--from-record`):**
-    - Usa `@Texto` o `@Texto#button|link|input|textbox` en argumentos de ref dentro de `batch` y `record replay` (se resuelve por paso contra el snapshot más reciente: visible primero, exacto > subcadena; `@@literal` escapa a `@literal`; si falla devuelve `{error, candidates}`).
+15. **batch avanzado (refs simbólicas fuzzy, `--heal`, asserts de página vs resumen, `$prev` y `--from-record`):**
+    - `@Texto` / `@Texto#rol` resuelve por orden `exact > ci > substring > fuzzy` (normalizado sin tildes/espacios/puntuación) `> fuzzy-role-relaxed` (si el rol no coincide pero hay candidato único sin filtrar). El resumen de cada paso incluye `"resolved": {"arg", "meta", "ref", "name"}`. `@@literal` escapa a `@literal`.
+    - Si un `@ref` falla, el error devuelve `"suggestions": [{name, role, score}]` (top-3). Con `batch --heal`, si falla SOLO por `@ref` y el mejor candidato tiene `score >= 0.72` y margen `>= 0.08` sobre el segundo, reintenta ese paso una vez y registra `"healed": {"from", "to_ref", "score"}` (nunca aplica a ambigüedades ni a fallos de assert/timeout/CDP).
     - `$prev.<key>` (y `$<n>.<key>`, base 1) sustituye campos del resumen de pasos previos (p. ej. `'$prev.url'`).
-    - Asserts opcionales por paso: `"assert_url_contains"`, `"assert_text"`, `"assert_ok": true|false`. Si falla, el sobre devuelve `ok:false`, `failed_step`, `reason:"assert failed: ..."` y código de salida `1` (detiene salvo `"continue_on_error": true`).
-    - `batch --from-record <nombre>` solo funciona con grabaciones paso a paso (si el registro contiene un `batch`, falla explícitamente porque el resumen no conserva los pasos internos). Usa `hb route "<tarea>"` para decidir entre `hb` y `harness` (`browser_exec`).
+    - Asserts: usa `"assert_page_contains"` / `"assert_page_not_contains"` (evalúa `document.body.innerText` vía CDP, verdad de la página, ideal tras `wait`/`navigate`/`click`) y `"assert_title_contains"` (`document.title`) cuando quieras comprobar la página real; usa `"assert_text"` (barato, busca solo en `summary`) para pasos como `text`. Si falla, devuelve `ok:false`, `failed_step`, `reason:"assert failed: ..."` y código `1`.
+    - `batch --from-record <nombre>` solo funciona con grabaciones paso a paso (si el registro contiene un `batch`, falla explícitamente). Usa `hb route "<tarea>"` para decidir entre `hb` y `harness` (`browser_exec`).
+16. **Plan roto por un `@ref` (bucle de auto-reparación + trampa de versión desplegada):**
+    - Antes de culpar al plan por un error desconocido o falta de `--heal`, **verifica la versión desplegada**: ejecuta `python3 /opt/data/browser/hb.py --help` y comprueba que lista `batch` (y `batch --help` lista `--heal`); si no, estás ejecutando una copia vieja de `hb.py`.
+    - Si `batch` falla en un `@ref`: lee `steps[failed_step-1].summary.suggestions` (o ejecuta una vez con `batch --heal` y revisa `summary.healed`), ajusta el `@ref` en el plan con el nombre/rol sugerido y re-ejecuta el `batch` sin tener que volver a hacer `snapshot`.
 
 ## Cuándo NO usarlo
 
