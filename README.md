@@ -408,10 +408,67 @@ Example 5 — Visit matching History links and collect titles (`history-links.js
   file to re-run batch flows. Symbolic `@refs` require a snapshot in the batch (e.g. a
   preceding `navigate` or `snapshot` step) before resolving.
 
+## Project layout & install
+
+`hb.py` is a thin CLI shim backed by the `hb/` package (`skill/scripts/` carries an identical mirror):
+
+```text
+.
+├── hb.py                  # Thin CLI shim (adjusts sys.path from __file__, calls hb.cli.main)
+├── hb/                    # Core package
+│   ├── __init__.py        # Package metadata (__version__) and public re-exports
+│   ├── state.py           # Env/config (CDP, PORT, STATE), path helpers, JSON state I/O
+│   ├── cdp.py             # HTTP/WebSocket transport, tab lookup, CDPClient
+│   ├── snapshot.py        # Snapshot JS, element lookup, wait helpers, geometry
+│   ├── input.py           # Mouse/key dispatch, with_page, dialog/action waits
+│   ├── cmds_nav.py        # navigate, reload, back/forward, find, js, screenshot, tabs, wait
+│   ├── cmds_interact.py   # snapshot, text, click, type, fill, check, options/choose/select, press, hover, scroll, drag
+│   ├── cmds_frames.py     # frames, frame, dialog, config, upload, jsfile
+│   ├── cmds_page.py       # cookies, cookie-set, viewport, pdf
+│   ├── emulate.py         # emulate presets/overrides, printmedia, throttle
+│   ├── collector.py       # Collector JSONL helpers, RPC client, lifecycle, cmd__collector
+│   ├── collector_daemon.py # Background CollectorDaemon (Network/Console/Tracing/Emulation)
+│   ├── cmds_net.py        # Network capture merge helpers and cmd_net
+│   ├── cmds_console.py    # Console ring trimming/formatting and cmd_console
+│   ├── record.py          # record start/stop/list/replay, trace, _TeeStream
+│   ├── meta.py            # links, images, meta, attr
+│   ├── downloads.py       # download, downloads
+│   ├── storage.py         # localStorage, sessionStorage, IndexedDB
+│   ├── touch.py           # tap, touchmove, swipe, touchscreen
+│   ├── ax.py              # Accessibility tree (ax, axfind)
+│   ├── perf.py            # cache, perf, sw, permission
+│   ├── batchvars.py       # Batch constants, variable loading/expansion, secret redaction
+│   ├── batch_validate.py  # Batch preflight var scan and control-flow validation
+│   ├── refs.py            # Symbolic @ref resolution and fuzzy scoring
+│   ├── refs_heal.py       # Symbolic @ref auto-healing and record conversion
+│   ├── batch.py           # Batch step parsing and recording-to-batch conversion
+│   ├── batch_eval.py      # Batch var substitution, summary compaction, assertions
+│   ├── batch_flow.py      # Control-flow condition evaluation and foreach resolution
+│   ├── batch_runners.py   # Batch execution block and step runners
+│   ├── batchexec.py       # Batch dry-run rendering and _execute_batch
+│   ├── cmds_batch.py      # cmd_batch command handler
+│   ├── plans.py           # Reusable plan library (cmd_plan)
+│   ├── route.py           # Deterministic hb vs harness classifier (cmd_route)
+│   └── cli.py             # Argument parser, dispatch table, recording tee
+├── skill/
+│   ├── SKILL.md           # Hermes Agent skill & cookbook
+│   └── scripts/           # Mirror of hb.py shim + hb/ package for deployment
+└── tests/                 # Unit test suite (python3 -m unittest discover -s tests)
+```
+
+**Install / deploy:** Copy **both** the `hb.py` shim and the `hb/` package directory together to your target directory (a single-file copy of `hb.py` alone will not run):
+
+```bash
+cp -r hb.py hb /opt/data/browser/
+# or from the skill bundle:
+cp -r skill/scripts/hb.py skill/scripts/hb /opt/data/browser/
+```
+
 ## Hermes Agent skill
 
 `skill/` contains a ready-to-install Hermes skill (`SKILL.md` shows the container layout
-used in production — `/opt/data/browser/hb.py`, CDP `9224` — adjust paths to your deployment).
+used in production — `/opt/data/browser/hb.py` alongside `/opt/data/browser/hb/`, CDP `9224` —
+adjust paths to your deployment).
 With the skill loaded, the agent drives pages by ref instead of writing per-page code —
 which is what lets a cheap fast model (e.g. `gpt-6-luna` on OpenCode Go) handle browser
 work that previously needed a frontier model.
