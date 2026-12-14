@@ -4331,6 +4331,22 @@ class _TeeStream:
 
 
 _BATCH_MAX_STEPS = 50
+_BATCH_MAX_DEPTH = 3
+_BATCH_FOREACH_DEFAULT_MAX = 20
+_BATCH_FOREACH_HARD_CAP = 50
+_BATCH_WHILE_DEFAULT_MAX = 5
+_BATCH_WHILE_HARD_CAP = 20
+_BATCH_SUBSTEP_BUDGET = 500
+_BATCH_CONTROL_KEYS = frozenset({"if", "foreach", "while"})
+_BATCH_EXPR_OPS = frozenset({
+    "url_contains",
+    "url_is",
+    "title_contains",
+    "page_contains",
+    "page_not_contains",
+    "var_set",
+    "var_is",
+})
 _BATCH_SUMMARY_CAP = 600
 _BATCH_BANNED_CMDS = frozenset({"batch", "_collector", "replay", "plan"})
 _BATCH_SKIP_KEYS = frozenset({
@@ -4474,6 +4490,8 @@ def _subst_template_str(
     missing_out=None,
     used_secrets_out=None,
     placeholder_missing=None,
+    loop_vars=None,
+    loop_values=None,
 ):
     """Expand ${NAME} and ${NAME:-default} with $${NAME} escape; return (result, error_or_none)."""
     if not isinstance(text, str) or "$" not in text:
@@ -4514,12 +4532,54 @@ def _subst_template_str(
 
             inner = text[i + 2 : j - 1]
             if ":-" in inner:
-                name, default_val = inner.split(":-", 1)
+                raw_name, default_val = inner.split(":-", 1)
             else:
-                name, default_val = inner, None
-            if not _ENV_VAR_NAME_RE.match(name):
+                raw_name, default_val = inner, None
+
+            if "." in raw_name:
+                base_name, attr_name = raw_name.split(".", 1)
+                if not _ENV_VAR_NAME_RE.match(base_name) or not _ENV_VAR_NAME_RE.match(attr_name):
+                    return None, f"invalid variable syntax: ${{{inner}}}"
+            else:
+                base_name, attr_name = raw_name, None
+                if not _ENV_VAR_NAME_RE.match(base_name):
+                    return None, f"invalid variable syntax: ${{{inner}}}"
+
+            in_loop_scope = (
+                (loop_values is not None and base_name in loop_values)
+                or (loop_vars is not None and base_name in loop_vars)
+            )
+            if attr_name is not None and not in_loop_scope:
                 return None, f"invalid variable syntax: ${{{inner}}}"
 
+            if loop_values is not None and base_name in loop_values:
+                lval = loop_values[base_name]
+                if attr_name is None:
+                    if isinstance(lval, dict):
+                        val = str(lval.get("_primary", json.dumps(lval, ensure_ascii=False)))
+                    else:
+                        val = "" if lval is None else str(lval)
+                    out.append(val)
+                else:
+                    if isinstance(lval, dict) and attr_name in lval and attr_name != "_primary":
+                        av = lval[attr_name]
+                        out.append("" if av is None else str(av))
+                    elif default_val is not None:
+                        out.append(default_val)
+                    else:
+                        return None, f"unresolved loop attribute '${{{raw_name}}}'"
+                i = j
+                continue
+
+            if loop_vars is not None and base_name in loop_vars:
+                if placeholder_missing is not None:
+                    out.append(placeholder_missing)
+                else:
+                    out.append(f"${{{inner}}}")
+                i = j
+                continue
+
+            name = base_name
             is_secret = bool(_SECRET_VAR_RE.search(name))
             if name in vars_map:
                 val = vars_map[name]
@@ -4546,18 +4606,72 @@ def _subst_template_str(
     return "".join(out), None
 
 
-def _batch_preflight_vars(raw_steps, vars_map, secret_values, allow_missing=False):
-    """Scan entire plan for ${...} syntax errors and missing required variables before step 1."""
+def _batch_preflight_block(raw_steps, vars_map, secret_values, missing, depth=0, loop_vars=frozenset()):
     if not isinstance(raw_steps, list):
-        _batch_err("batch espera un array JSON de pasos", secret_values=secret_values)
+        _batch_err(
+            "batch espera un array JSON de pasos",
+            exit_code=2 if depth > 0 else 1,
+            secret_values=secret_values,
+        )
     if len(raw_steps) > _BATCH_MAX_STEPS:
-        _batch_err(f"demasiados pasos ({len(raw_steps)} > {_BATCH_MAX_STEPS})", secret_values=secret_values)
+        _batch_err(
+            f"demasiados pasos ({len(raw_steps)} > {_BATCH_MAX_STEPS})",
+            exit_code=2 if depth > 0 else 1,
+            secret_values=secret_values,
+        )
 
-    missing = []
     for idx, item in enumerate(raw_steps, start=1):
         if not isinstance(item, dict):
             continue
         to_scan = []
+        if "if" in item:
+            if isinstance(item.get("if"), str):
+                to_scan.append(item["if"])
+            for ak in _BATCH_ASSERT_STR_KEYS:
+                if isinstance(item.get(ak), str):
+                    to_scan.append(item[ak])
+            for s in to_scan:
+                _res, err = _subst_template_str(
+                    s, vars_map, missing_out=missing, used_secrets_out=secret_values, loop_vars=loop_vars,
+                )
+                if err is not None:
+                    _batch_err(f"paso {idx}: {err}", step=idx, secret_values=secret_values)
+            if isinstance(item.get("then"), list):
+                _batch_preflight_block(item["then"], vars_map, secret_values, missing, depth=depth + 1, loop_vars=loop_vars)
+            if isinstance(item.get("else"), list):
+                _batch_preflight_block(item["else"], vars_map, secret_values, missing, depth=depth + 1, loop_vars=loop_vars)
+            continue
+
+        if "foreach" in item:
+            if isinstance(item.get("foreach"), str):
+                to_scan.append(item["foreach"])
+            if isinstance(item.get("filter"), str):
+                to_scan.append(item["filter"])
+            for s in to_scan:
+                _res, err = _subst_template_str(
+                    s, vars_map, missing_out=missing, used_secrets_out=secret_values, loop_vars=loop_vars,
+                )
+                if err is not None:
+                    _batch_err(f"paso {idx}: {err}", step=idx, secret_values=secret_values)
+            as_name = item.get("as", "item")
+            child_loop_vars = loop_vars | ({as_name, "index"} if isinstance(as_name, str) and _ENV_VAR_NAME_RE.match(as_name) else {"index"})
+            if isinstance(item.get("do"), list):
+                _batch_preflight_block(item["do"], vars_map, secret_values, missing, depth=depth + 1, loop_vars=child_loop_vars)
+            continue
+
+        if "while" in item:
+            if isinstance(item.get("while"), str):
+                to_scan.append(item["while"])
+            for s in to_scan:
+                _res, err = _subst_template_str(
+                    s, vars_map, missing_out=missing, used_secrets_out=secret_values, loop_vars=loop_vars,
+                )
+                if err is not None:
+                    _batch_err(f"paso {idx}: {err}", step=idx, secret_values=secret_values)
+            if isinstance(item.get("do"), list):
+                _batch_preflight_block(item["do"], vars_map, secret_values, missing, depth=depth + 1, loop_vars=loop_vars)
+            continue
+
         if isinstance(item.get("run"), str):
             to_scan.append(item["run"])
         if isinstance(item.get("cmd"), str):
@@ -4577,10 +4691,16 @@ def _batch_preflight_vars(raw_steps, vars_map, secret_values, allow_missing=Fals
                 vars_map,
                 missing_out=missing,
                 used_secrets_out=secret_values,
+                loop_vars=loop_vars,
             )
             if err is not None:
                 _batch_err(f"paso {idx}: {err}", step=idx, secret_values=secret_values)
 
+
+def _batch_preflight_vars(raw_steps, vars_map, secret_values, allow_missing=False):
+    """Scan entire plan (including control blocks) for ${...} syntax errors and missing required variables."""
+    missing = []
+    _batch_preflight_block(raw_steps, vars_map, secret_values, missing, depth=0, loop_vars=frozenset())
     if missing and not allow_missing:
         _batch_err(
             f"missing vars: [{','.join(missing)}]",
@@ -4597,6 +4717,8 @@ def _batch_expand_step_env(
     redact_secrets=False,
     placeholder_missing=None,
     secret_values=None,
+    loop_vars=None,
+    loop_values=None,
 ):
     """Expand ${VAR} in a step's run/cmd/args/assert fields; returns (cmd, step_args, asserts, step_secrets)."""
     step_secrets = set()
@@ -4608,6 +4730,8 @@ def _batch_expand_step_env(
             redact_secrets=redact_secrets,
             used_secrets_out=step_secrets,
             placeholder_missing=placeholder_missing,
+            loop_vars=loop_vars,
+            loop_values=loop_values,
         )
         if err is not None:
             _batch_err(f"paso {idx}: {err}", step=idx, secret_values=secret_values)
@@ -5054,7 +5178,7 @@ def _heal_parsed_symbolic_refs(parsed):
     return True, healed_info, resolved_info
 
 
-def _batch_subst_vars(step_args, results):
+def _batch_subst_vars(step_args, results, prev_entry=None):
     """Substitute $prev.<key> and $<n>.<key> references using prior step summaries."""
     if not step_args or not any("$" in a for a in step_args):
         return list(step_args), None
@@ -5076,10 +5200,11 @@ def _batch_subst_vars(step_args, results):
             src = m.group(2)
             path = m.group(3)
             if src == "prev":
-                if not results:
+                target_entry = prev_entry if prev_entry is not None else (results[-1] if results else None)
+                if not target_entry:
                     err_msg = f"variable no resuelta: $prev.{path} (sin paso previo)"
                     return m.group(0)
-                cur = results[-1].get("summary", {})
+                cur = target_entry.get("summary", {})
             else:
                 idx = int(src)
                 if idx < 1 or idx > len(results):
@@ -5212,6 +5337,205 @@ def _batch_steps_from_record(target):
     return raw_steps, rec_file
 
 
+def _validate_control_expr(
+    raw_expr,
+    idx,
+    vars_map,
+    placeholder_missing=None,
+    secret_values=None,
+    loop_vars=None,
+    context_label="if",
+):
+    """Validate a control-flow condition expression before execution (exit 2 on invalid)."""
+    if not isinstance(raw_expr, str) or not raw_expr.strip():
+        _batch_err(
+            f"paso {idx} ({context_label}): expresion vacia o invalida",
+            exit_code=2,
+            step=idx,
+            secret_values=secret_values,
+        )
+    raw_stripped = raw_expr.strip()
+    if raw_stripped == "prev_ok":
+        return {"op": "prev_ok", "arg": "", "raw": raw_expr}
+
+    expanded, err = _subst_template_str(
+        raw_expr,
+        vars_map or {},
+        used_secrets_out=secret_values,
+        placeholder_missing=placeholder_missing,
+        loop_vars=loop_vars,
+    )
+    if err is not None:
+        _batch_err(f"paso {idx} ({context_label}): {err}", exit_code=2, step=idx, secret_values=secret_values)
+
+    text = expanded.strip()
+    if ":" not in raw_stripped:
+        _batch_err(
+            f"paso {idx} ({context_label}): expresion desconocida '{raw_expr}'",
+            exit_code=2,
+            step=idx,
+            secret_values=secret_values,
+        )
+    raw_op, raw_arg = raw_stripped.split(":", 1)
+    if raw_op not in _BATCH_EXPR_OPS:
+        _batch_err(
+            f"paso {idx} ({context_label}): expresion desconocida '{raw_expr}'",
+            exit_code=2,
+            step=idx,
+            secret_values=secret_values,
+        )
+    _op, arg = text.split(":", 1)
+    if raw_op == "var_set":
+        if not _ENV_VAR_NAME_RE.match(arg):
+            _batch_err(
+                f"paso {idx} ({context_label}): nombre de variable invalido en var_set: '{arg}'",
+                exit_code=2,
+                step=idx,
+                secret_values=secret_values,
+            )
+    elif raw_op == "var_is":
+        if "=" not in raw_arg:
+            _batch_err(
+                f"paso {idx} ({context_label}): var_is requiere NAME=val: '{raw_expr}'",
+                exit_code=2,
+                step=idx,
+                secret_values=secret_values,
+            )
+        vname, _vval = arg.split("=", 1)
+        if not _ENV_VAR_NAME_RE.match(vname):
+            _batch_err(
+                f"paso {idx} ({context_label}): nombre de variable invalido en var_is: '{vname}'",
+                exit_code=2,
+                step=idx,
+                secret_values=secret_values,
+            )
+    elif raw_arg == "":
+        _batch_err(
+            f"paso {idx} ({context_label}): argumento vacio en '{raw_expr}'",
+            exit_code=2,
+            step=idx,
+            secret_values=secret_values,
+        )
+    return {"op": raw_op, "arg": arg, "raw": raw_expr}
+
+
+def _validate_foreach_collection(
+    item,
+    idx,
+    vars_map,
+    placeholder_missing=None,
+    secret_values=None,
+    loop_vars=None,
+):
+    """Validate foreach collection spec and options before execution (exit 2 on invalid)."""
+    raw_coll = item.get("foreach")
+    if not isinstance(raw_coll, str) or not raw_coll.strip():
+        _batch_err(
+            f"paso {idx} (foreach): 'foreach' debe ser un string no vacio",
+            exit_code=2,
+            step=idx,
+            secret_values=secret_values,
+        )
+    coll_str = raw_coll.strip()
+    flt = item.get("filter")
+    if flt is not None and not isinstance(flt, str):
+        _batch_err(
+            f"paso {idx} (foreach): 'filter' debe ser string",
+            exit_code=2,
+            step=idx,
+            secret_values=secret_values,
+        )
+    if isinstance(flt, str):
+        _f_exp, f_err = _subst_template_str(
+            flt, vars_map or {}, used_secrets_out=secret_values, placeholder_missing=placeholder_missing, loop_vars=loop_vars,
+        )
+        if f_err is not None:
+            _batch_err(f"paso {idx} (foreach): {f_err}", exit_code=2, step=idx, secret_values=secret_values)
+    all_flag = item.get("all", False)
+    if not isinstance(all_flag, bool):
+        _batch_err(
+            f"paso {idx} (foreach): 'all' debe ser boolean",
+            exit_code=2,
+            step=idx,
+            secret_values=secret_values,
+        )
+
+    if coll_str == "links":
+        return "links", ""
+    if coll_str.startswith("refs:"):
+        substr = coll_str[5:]
+        if not substr:
+            _batch_err(
+                f"paso {idx} (foreach): 'refs:' requiere substring no vacio",
+                exit_code=2,
+                step=idx,
+                secret_values=secret_values,
+            )
+        _r_exp, r_err = _subst_template_str(
+            substr, vars_map or {}, used_secrets_out=secret_values, placeholder_missing=placeholder_missing, loop_vars=loop_vars,
+        )
+        if r_err is not None:
+            _batch_err(f"paso {idx} (foreach): {r_err}", exit_code=2, step=idx, secret_values=secret_values)
+        return "refs", substr
+    if coll_str.startswith("list:"):
+        raw_list = coll_str[5:]
+        exp_list, l_err = _subst_template_str(
+            raw_list, vars_map or {}, used_secrets_out=secret_values, placeholder_missing=placeholder_missing, loop_vars=loop_vars,
+        )
+        if l_err is not None:
+            _batch_err(f"paso {idx} (foreach): {l_err}", exit_code=2, step=idx, secret_values=secret_values)
+        try:
+            parsed = json.loads(exp_list)
+        except json.JSONDecodeError as e:
+            _batch_err(
+                f"paso {idx} (foreach): JSON invalido en 'list:': {e}",
+                exit_code=2,
+                step=idx,
+                secret_values=secret_values,
+            )
+        if not isinstance(parsed, list):
+            _batch_err(
+                f"paso {idx} (foreach): 'list:' debe ser un array JSON",
+                exit_code=2,
+                step=idx,
+                secret_values=secret_values,
+            )
+        return "list", raw_list
+    if coll_str.startswith("${") and coll_str.endswith("}"):
+        _v_exp, v_err = _subst_template_str(
+            coll_str, vars_map or {}, used_secrets_out=secret_values, placeholder_missing=placeholder_missing, loop_vars=loop_vars,
+        )
+        if v_err is not None:
+            _batch_err(f"paso {idx} (foreach): {v_err}", exit_code=2, step=idx, secret_values=secret_values)
+        return "var", coll_str
+
+    _batch_err(
+        f"paso {idx} (foreach): coleccion desconocida '{raw_coll}'",
+        exit_code=2,
+        step=idx,
+        secret_values=secret_values,
+    )
+
+
+def _validate_loop_max(item, idx, label, default_val, hard_cap, secret_values=None):
+    raw_max = item.get("max", default_val)
+    if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 1:
+        _batch_err(
+            f"paso {idx} ({label}): 'max' debe ser entero >= 1 (recibido: {raw_max!r})",
+            exit_code=2,
+            step=idx,
+            secret_values=secret_values,
+        )
+    if raw_max > hard_cap:
+        _batch_err(
+            f"paso {idx} ({label}): max={raw_max} supera el limite ({hard_cap})",
+            exit_code=2,
+            step=idx,
+            secret_values=secret_values,
+        )
+    return raw_max
+
+
 def _batch_parse_steps(
     raw_steps,
     parser,
@@ -5219,11 +5543,21 @@ def _batch_parse_steps(
     vars_map=None,
     placeholder_missing=None,
     secret_values=None,
+    depth=0,
+    loop_vars=frozenset(),
 ):
     if not isinstance(raw_steps, list):
-        _batch_err("batch espera un array JSON de pasos", secret_values=secret_values)
+        _batch_err(
+            "batch espera un array JSON de pasos",
+            exit_code=2 if depth > 0 else 1,
+            secret_values=secret_values,
+        )
     if len(raw_steps) > _BATCH_MAX_STEPS:
-        _batch_err(f"demasiados pasos ({len(raw_steps)} > {_BATCH_MAX_STEPS})", secret_values=secret_values)
+        _batch_err(
+            f"demasiados pasos ({len(raw_steps)} > {_BATCH_MAX_STEPS})",
+            exit_code=2 if depth > 0 else 1,
+            secret_values=secret_values,
+        )
 
     vars_map = vars_map or {}
     valid_cmds = sorted(k for k in sub.choices.keys() if k not in ("batch", "_collector", "plan"))
@@ -5231,9 +5565,193 @@ def _batch_parse_steps(
 
     for idx, item in enumerate(raw_steps, start=1):
         if not isinstance(item, dict):
-            _batch_err(f"paso {idx} debe ser un objeto JSON", step=idx, secret_values=secret_values)
+            _batch_err(
+                f"paso {idx} debe ser un objeto JSON",
+                exit_code=2 if depth > 0 else 1,
+                step=idx,
+                secret_values=secret_values,
+            )
         if "run" in item and "cmd" in item:
-            _batch_err(f"paso {idx} no puede incluir 'cmd' y 'run' a la vez", step=idx, secret_values=secret_values)
+            _batch_err(
+                f"paso {idx} no puede incluir 'cmd' y 'run' a la vez",
+                exit_code=2 if depth > 0 else 1,
+                step=idx,
+                secret_values=secret_values,
+            )
+
+        present_kinds = [k for k in ("if", "foreach", "while", "cmd", "run") if k in item]
+        if len(present_kinds) > 1:
+            _batch_err(
+                f"paso {idx} mezcla claves incompatibles: {', '.join(present_kinds)}",
+                exit_code=2,
+                step=idx,
+                secret_values=secret_values,
+            )
+
+        if "if" in item:
+            if depth + 1 > _BATCH_MAX_DEPTH:
+                _batch_err(
+                    f"paso {idx} (if): profundidad de anidamiento excede el maximo ({_BATCH_MAX_DEPTH})",
+                    exit_code=2,
+                    step=idx,
+                    secret_values=secret_values,
+                )
+            _validate_control_expr(
+                item["if"], idx, vars_map,
+                placeholder_missing=placeholder_missing,
+                secret_values=secret_values,
+                loop_vars=loop_vars,
+                context_label="if",
+            )
+            if not isinstance(item.get("then"), list):
+                _batch_err(
+                    f"paso {idx} (if): 'then' debe ser un array de pasos",
+                    exit_code=2,
+                    step=idx,
+                    secret_values=secret_values,
+                )
+            else_raw = item.get("else")
+            if "else" in item and else_raw is not None and not isinstance(else_raw, list):
+                _batch_err(
+                    f"paso {idx} (if): 'else' debe ser un array de pasos",
+                    exit_code=2,
+                    step=idx,
+                    secret_values=secret_values,
+                )
+            then_steps = _batch_parse_steps(
+                item["then"], parser, sub,
+                vars_map=vars_map,
+                placeholder_missing=placeholder_missing,
+                secret_values=secret_values,
+                depth=depth + 1,
+                loop_vars=loop_vars,
+            )
+            else_steps = (
+                _batch_parse_steps(
+                    else_raw, parser, sub,
+                    vars_map=vars_map,
+                    placeholder_missing=placeholder_missing,
+                    secret_values=secret_values,
+                    depth=depth + 1,
+                    loop_vars=loop_vars,
+                )
+                if else_raw is not None
+                else None
+            )
+            normalized.append({
+                "n": idx,
+                "kind": "if",
+                "cmd": "if",
+                "depth": depth,
+                "if": item["if"],
+                "then": then_steps,
+                "else": else_steps,
+                "continue_on_error": bool(item.get("continue_on_error", False)),
+            })
+            continue
+
+        if "foreach" in item:
+            if depth + 1 > _BATCH_MAX_DEPTH:
+                _batch_err(
+                    f"paso {idx} (foreach): profundidad de anidamiento excede el maximo ({_BATCH_MAX_DEPTH})",
+                    exit_code=2,
+                    step=idx,
+                    secret_values=secret_values,
+                )
+            as_var = item.get("as", "item")
+            if not isinstance(as_var, str) or not _ENV_VAR_NAME_RE.match(as_var):
+                _batch_err(
+                    f"paso {idx} (foreach): nombre 'as' invalido: {as_var!r}",
+                    exit_code=2,
+                    step=idx,
+                    secret_values=secret_values,
+                )
+            max_iters = _validate_loop_max(
+                item, idx, "foreach", _BATCH_FOREACH_DEFAULT_MAX, _BATCH_FOREACH_HARD_CAP, secret_values=secret_values,
+            )
+            coll_kind, coll_arg = _validate_foreach_collection(
+                item, idx, vars_map,
+                placeholder_missing=placeholder_missing,
+                secret_values=secret_values,
+                loop_vars=loop_vars,
+            )
+            if not isinstance(item.get("do"), list):
+                _batch_err(
+                    f"paso {idx} (foreach): 'do' debe ser un array de pasos",
+                    exit_code=2,
+                    step=idx,
+                    secret_values=secret_values,
+                )
+            child_loop_vars = loop_vars | {as_var, "index"}
+            do_steps = _batch_parse_steps(
+                item["do"], parser, sub,
+                vars_map=vars_map,
+                placeholder_missing=placeholder_missing,
+                secret_values=secret_values,
+                depth=depth + 1,
+                loop_vars=child_loop_vars,
+            )
+            normalized.append({
+                "n": idx,
+                "kind": "foreach",
+                "cmd": "foreach",
+                "depth": depth,
+                "foreach": item["foreach"],
+                "coll_kind": coll_kind,
+                "coll_arg": coll_arg,
+                "as": as_var,
+                "max": max_iters,
+                "filter": item.get("filter"),
+                "all": bool(item.get("all", False)),
+                "do": do_steps,
+                "continue_on_error": bool(item.get("continue_on_error", False)),
+            })
+            continue
+
+        if "while" in item:
+            if depth + 1 > _BATCH_MAX_DEPTH:
+                _batch_err(
+                    f"paso {idx} (while): profundidad de anidamiento excede el maximo ({_BATCH_MAX_DEPTH})",
+                    exit_code=2,
+                    step=idx,
+                    secret_values=secret_values,
+                )
+            _validate_control_expr(
+                item["while"], idx, vars_map,
+                placeholder_missing=placeholder_missing,
+                secret_values=secret_values,
+                loop_vars=loop_vars,
+                context_label="while",
+            )
+            max_iters = _validate_loop_max(
+                item, idx, "while", _BATCH_WHILE_DEFAULT_MAX, _BATCH_WHILE_HARD_CAP, secret_values=secret_values,
+            )
+            if not isinstance(item.get("do"), list):
+                _batch_err(
+                    f"paso {idx} (while): 'do' debe ser un array de pasos",
+                    exit_code=2,
+                    step=idx,
+                    secret_values=secret_values,
+                )
+            do_steps = _batch_parse_steps(
+                item["do"], parser, sub,
+                vars_map=vars_map,
+                placeholder_missing=placeholder_missing,
+                secret_values=secret_values,
+                depth=depth + 1,
+                loop_vars=loop_vars,
+            )
+            normalized.append({
+                "n": idx,
+                "kind": "while",
+                "cmd": "while",
+                "depth": depth,
+                "while": item["while"],
+                "max": max_iters,
+                "do": do_steps,
+                "continue_on_error": bool(item.get("continue_on_error", False)),
+            })
+            continue
 
         cmd, step_args, asserts, step_secrets = _batch_expand_step_env(
             item,
@@ -5242,17 +5760,25 @@ def _batch_parse_steps(
             redact_secrets=False,
             placeholder_missing=placeholder_missing,
             secret_values=secret_values,
+            loop_vars=loop_vars,
         )
         all_secrets = set(secret_values or ()) | step_secrets
 
         if cmd in _BATCH_BANNED_CMDS or (
             cmd == "record" and (not step_args or step_args[0] in ("start", "stop", "replay"))
         ):
-            _batch_err(f"comando prohibido en batch (paso {idx}): {cmd}", step=idx, cmd=cmd, secret_values=all_secrets)
+            _batch_err(
+                f"comando prohibido en batch (paso {idx}): {cmd}",
+                exit_code=2 if depth > 0 else 1,
+                step=idx,
+                cmd=cmd,
+                secret_values=all_secrets,
+            )
 
         if cmd not in sub.choices:
             _batch_err(
                 f"comando desconocido en paso {idx}: {cmd}",
+                exit_code=2 if depth > 0 else 1,
                 step=idx,
                 cmd=cmd,
                 valid_commands=valid_cmds,
@@ -5261,7 +5787,13 @@ def _batch_parse_steps(
 
         assert_ok = item.get("assert_ok")
         if assert_ok is not None and not isinstance(assert_ok, bool):
-            _batch_err(f"paso {idx} ({cmd}) 'assert_ok' debe ser boolean", step=idx, cmd=cmd, secret_values=all_secrets)
+            _batch_err(
+                f"paso {idx} ({cmd}) 'assert_ok' debe ser boolean",
+                exit_code=2 if depth > 0 else 1,
+                step=idx,
+                cmd=cmd,
+                secret_values=all_secrets,
+            )
 
         err_buf = io.StringIO()
         out_buf = io.StringIO()
@@ -5270,11 +5802,19 @@ def _batch_parse_steps(
                 parsed_args = parser.parse_args([cmd, *step_args])
         except SystemExit:
             msg = (err_buf.getvalue() or out_buf.getvalue() or f"argumentos invalidos en paso {idx}").strip()
-            _batch_err(f"paso {idx} ({cmd}): {msg}", step=idx, cmd=cmd, secret_values=all_secrets)
+            _batch_err(
+                f"paso {idx} ({cmd}): {msg}",
+                exit_code=2 if depth > 0 else 1,
+                step=idx,
+                cmd=cmd,
+                secret_values=all_secrets,
+            )
 
         normalized.append({
             "n": idx,
+            "kind": "leaf",
             "cmd": cmd,
+            "depth": depth,
             "args": step_args,
             "raw": item,
             "parsed": parsed_args,
@@ -5395,20 +5935,29 @@ def _trunc_needle(needle, limit=_ASSERT_NEEDLE_CAP):
     return s[:limit - 3] + "..."
 
 
-def _batch_eval_live_page(need_text, need_title):
-    """Evaluate document.body.innerText and/or document.title via live CDP Runtime.evaluate."""
-    out = {"text": "", "title": ""}
+def _batch_eval_live_state(need_url=False, need_title=False, need_text=False):
+    """Evaluate location.href, document.title, and/or document.body.innerText via live CDP."""
+    out = {"url": "", "title": "", "text": ""}
 
     def f(c):
-        if need_text:
-            val = c.ev("(document.body && document.body.innerText) || ''")
-            out["text"] = "" if val is None else str(val)
+        if need_url:
+            uval = c.ev("location.href || ''")
+            out["url"] = "" if uval is None else str(uval)
         if need_title:
             tval = c.ev("document.title || ''")
             out["title"] = "" if tval is None else str(tval)
+        if need_text:
+            val = c.ev("(document.body && document.body.innerText) || ''")
+            out["text"] = "" if val is None else str(val)
 
     with_page(f)
-    return out["text"], out["title"]
+    return out
+
+
+def _batch_eval_live_page(need_text, need_title):
+    """Evaluate document.body.innerText and/or document.title via live CDP Runtime.evaluate."""
+    live = _batch_eval_live_state(need_url=False, need_title=need_title, need_text=need_text)
+    return live["text"], live["title"]
 
 
 def _batch_eval_asserts(st, summary, raw_step_ok, last_url):
@@ -5471,6 +6020,303 @@ def _batch_eval_asserts(st, summary, raw_step_ok, last_url):
     return effective_ok, None
 
 
+def _batch_dry_run_steps(steps, vars_map, secret_values, loop_vars=frozenset()):
+    """Render expanded dry-run step tree with secret redaction and dynamic control nodes."""
+    plan = []
+    for st in steps:
+        kind = st["kind"]
+        if kind == "if":
+            dry_expr, _ = _subst_template_str(
+                st["if"], vars_map, redact_secrets=True, loop_vars=loop_vars,
+            )
+            item = {
+                "n": st["n"],
+                "cmd": "if",
+                "if": dry_expr,
+                "dynamic": True,
+                **({"depth": st["depth"]} if st["depth"] > 0 else {}),
+                **({"continue_on_error": True} if st["continue_on_error"] else {}),
+                "then": _batch_dry_run_steps(st["then"], vars_map, secret_values, loop_vars=loop_vars),
+            }
+            if st["else"] is not None:
+                item["else"] = _batch_dry_run_steps(st["else"], vars_map, secret_values, loop_vars=loop_vars)
+            plan.append(item)
+            continue
+
+        if kind == "foreach":
+            dry_coll, _ = _subst_template_str(
+                st["foreach"], vars_map, redact_secrets=True, loop_vars=loop_vars,
+            )
+            child_loop_vars = loop_vars | {st["as"], "index"}
+            item = {
+                "n": st["n"],
+                "cmd": "foreach",
+                "foreach": dry_coll,
+                "as": st["as"],
+                "max": st["max"],
+                "dynamic": True,
+                **({"filter": _subst_template_str(st["filter"], vars_map, redact_secrets=True, loop_vars=loop_vars)[0]} if st["filter"] is not None else {}),
+                **({"all": True} if st["all"] else {}),
+                **({"depth": st["depth"]} if st["depth"] > 0 else {}),
+                **({"continue_on_error": True} if st["continue_on_error"] else {}),
+                "do": _batch_dry_run_steps(st["do"], vars_map, secret_values, loop_vars=child_loop_vars),
+            }
+            plan.append(item)
+            continue
+
+        if kind == "while":
+            dry_expr, _ = _subst_template_str(
+                st["while"], vars_map, redact_secrets=True, loop_vars=loop_vars,
+            )
+            item = {
+                "n": st["n"],
+                "cmd": "while",
+                "while": dry_expr,
+                "max": st["max"],
+                "dynamic": True,
+                **({"depth": st["depth"]} if st["depth"] > 0 else {}),
+                **({"continue_on_error": True} if st["continue_on_error"] else {}),
+                "do": _batch_dry_run_steps(st["do"], vars_map, secret_values, loop_vars=loop_vars),
+            }
+            plan.append(item)
+            continue
+
+        dry_cmd, dry_args, dry_asserts, _ = _batch_expand_step_env(
+            st["raw"],
+            st["n"],
+            vars_map,
+            redact_secrets=True,
+            secret_values=secret_values,
+            loop_vars=loop_vars,
+        )
+        item = {
+            "n": st["n"],
+            "cmd": dry_cmd,
+            "args": dry_args,
+        }
+        if st["depth"] > 0:
+            item["depth"] = st["depth"]
+        if st["continue_on_error"]:
+            item["continue_on_error"] = True
+        for ak in _BATCH_ASSERT_STR_KEYS:
+            if dry_asserts[ak] is not None:
+                item[ak] = dry_asserts[ak]
+        if st["assert_ok"] is not None:
+            item["assert_ok"] = st["assert_ok"]
+        plan.append(item)
+    return plan
+
+
+def _eval_control_expr(raw_expr, vars_map, loop_values, last_top_ok, secret_values=None):
+    """Evaluate an if/while expression against live CDP state, vars, or last_top_ok."""
+    expanded, err = _subst_template_str(
+        raw_expr,
+        vars_map,
+        loop_vars=set(loop_values.keys()),
+        loop_values=loop_values,
+    )
+    if err is not None:
+        return False, str(raw_expr), err
+    expr = expanded.strip()
+    redacted_expr = _redact_secret_text(expr, secret_values, exact_short=secret_values)
+    if expr == "prev_ok":
+        res = bool(last_top_ok)
+        return res, f"prev_ok -> {'true' if res else 'false'}", None
+
+    op, arg = expr.split(":", 1)
+    if op == "var_set":
+        if arg in loop_values:
+            res = bool(loop_values[arg])
+        else:
+            res = bool(vars_map.get(arg))
+        return res, f"{redacted_expr} -> {'true' if res else 'false'}", None
+
+    if op == "var_is":
+        vname, expected = arg.split("=", 1)
+        if vname in loop_values:
+            lv = loop_values[vname]
+            actual = str(lv.get("_primary", "")) if isinstance(lv, dict) else ("" if lv is None else str(lv))
+        else:
+            actual = vars_map.get(vname)
+        res = (actual is not None) and (actual == expected)
+        return res, f"{redacted_expr} -> {'true' if res else 'false'}", None
+
+    need_url = op in ("url_contains", "url_is")
+    need_title = op == "title_contains"
+    need_text = op in ("page_contains", "page_not_contains")
+    try:
+        live = _batch_eval_live_state(need_url=need_url, need_title=need_title, need_text=need_text)
+    except SystemExit as e:
+        return False, redacted_expr, f"could not evaluate condition ({e})"
+    except Exception as e:
+        return False, redacted_expr, f"could not evaluate condition ({e})"
+
+    if op == "url_contains":
+        res = arg in live["url"]
+    elif op == "url_is":
+        res = live["url"] == arg
+    elif op == "title_contains":
+        res = arg in live["title"]
+    elif op == "page_contains":
+        res = arg in live["text"]
+    elif op == "page_not_contains":
+        res = arg not in live["text"]
+    else:
+        return False, redacted_expr, f"unknown condition expression: {redacted_expr}"
+    return res, f"{redacted_expr} -> {'true' if res else 'false'}", None
+
+
+def _load_or_take_snap_for_foreach():
+    """Return latest snapshot.json, or capture one snapshot via CDP if none exists."""
+    sp = _snap_path()
+    if sp.exists():
+        return load_snap()
+    snap_out = {}
+
+    def f(c):
+        nonlocal snap_out
+        snap_out = do_snapshot(c)
+
+    with_page(f)
+    return snap_out
+
+
+def _normalize_foreach_item(val):
+    """Normalize an item from list:/JSON var array to scalar string or dict with _primary."""
+    if isinstance(val, dict):
+        d = dict(val)
+        if "_primary" not in d:
+            d["_primary"] = str(d.get("href") or d.get("ref") or json.dumps(val, ensure_ascii=False))
+        return d
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    return str(val)
+
+
+def _resolve_foreach_items(st, vars_map, loop_values):
+    """Resolve foreach collection once before the loop starts (snapshots/refs are frozen)."""
+    coll_kind = st["coll_kind"]
+    coll_arg = st["coll_arg"]
+    lvars = set(loop_values.keys())
+
+    if coll_kind in ("links", "refs"):
+        try:
+            snap = _load_or_take_snap_for_foreach()
+        except SystemExit as e:
+            return None, f"foreach {coll_kind} snapshot error: {e}"
+        except Exception as e:
+            return None, f"foreach {coll_kind} snapshot error: {e}"
+
+        if coll_kind == "links":
+            base_url = snap.get("url", "") or ""
+            base_host = urllib.parse.urlparse(base_url).netloc.lower()
+            same_host = not bool(st["all"])
+            filter_str = None
+            if st["filter"] is not None:
+                filter_str, f_err = _subst_template_str(
+                    st["filter"], vars_map, loop_vars=lvars, loop_values=loop_values,
+                )
+                if f_err is not None:
+                    return None, f_err
+
+            href_to_ref = {}
+            for el in snap.get("elements") or []:
+                if isinstance(el, dict) and el.get("tag") == "a" and el.get("href"):
+                    ahref = urllib.parse.urljoin(base_url, str(el["href"]).strip()) if base_url else str(el["href"]).strip()
+                    if ahref and ahref not in href_to_ref:
+                        href_to_ref[ahref] = str(el.get("ref") or "")
+
+            raw_links = snap.get("links")
+            if raw_links is None:
+                raw_links = [
+                    {"text": e.get("name", ""), "href": e.get("href", "")}
+                    for e in (snap.get("elements") or [])
+                    if isinstance(e, dict) and e.get("tag") == "a" and e.get("href")
+                ]
+
+            seen = set()
+            items = []
+            for entry in raw_links:
+                if not isinstance(entry, dict):
+                    continue
+                href = str(entry.get("href") or "").strip()
+                if not href or href.lower().startswith("javascript:"):
+                    continue
+                abs_href = urllib.parse.urljoin(base_url, href) if base_url else href
+                if abs_href in seen:
+                    continue
+                if same_host and base_host:
+                    link_host = urllib.parse.urlparse(abs_href).netloc.lower()
+                    if link_host != base_host:
+                        continue
+                if filter_str and filter_str not in abs_href:
+                    continue
+                seen.add(abs_href)
+                items.append({
+                    "href": abs_href,
+                    "text": str(entry.get("text") or ""),
+                    "ref": href_to_ref.get(abs_href, ""),
+                    "_primary": abs_href,
+                })
+            return items, None
+
+        # coll_kind == "refs"
+        substr, r_err = _subst_template_str(
+            coll_arg, vars_map, loop_vars=lvars, loop_values=loop_values,
+        )
+        if r_err is not None:
+            return None, r_err
+        needle = substr.lower()
+        items = []
+        for el in snap.get("elements") or []:
+            if not isinstance(el, dict):
+                continue
+            name = str(el.get("name") or "")
+            if needle in name.lower():
+                ref = str(el.get("ref") or "")
+                items.append({
+                    "ref": ref,
+                    "text": name,
+                    "href": str(el.get("href") or ""),
+                    "_primary": ref,
+                })
+        return items, None
+
+    if coll_kind == "list":
+        exp_list, l_err = _subst_template_str(
+            coll_arg, vars_map, loop_vars=lvars, loop_values=loop_values,
+        )
+        if l_err is not None:
+            return None, l_err
+        try:
+            parsed = json.loads(exp_list)
+        except json.JSONDecodeError as e:
+            return None, f"JSON invalido en foreach list: {e}"
+        if not isinstance(parsed, list):
+            return None, "foreach list debe ser un array JSON"
+        return [_normalize_foreach_item(x) for x in parsed], None
+
+    # coll_kind == "var"
+    exp_val, v_err = _subst_template_str(
+        coll_arg, vars_map, loop_vars=lvars, loop_values=loop_values,
+    )
+    if v_err is not None:
+        return None, v_err
+    stripped = exp_val.strip()
+    if stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, list):
+                return [_normalize_foreach_item(x) for x in parsed], None
+        except json.JSONDecodeError:
+            pass
+    if not stripped:
+        return [], None
+    return [part.strip() for part in exp_val.split(",") if part.strip()], None
+
+
 def _execute_batch(args, raw_steps, from_record_path=None, stdin_used=False):
     vars_map, secret_values = _load_batch_vars(
         vars_cli=getattr(args, "vars_cli", None),
@@ -5490,28 +6336,7 @@ def _execute_batch(args, raw_steps, from_record_path=None, stdin_used=False):
     )
 
     if args.dry_run:
-        plan = []
-        for st in steps:
-            dry_cmd, dry_args, dry_asserts, _ = _batch_expand_step_env(
-                st["raw"],
-                st["n"],
-                vars_map,
-                redact_secrets=True,
-                secret_values=secret_values,
-            )
-            item = {
-                "n": st["n"],
-                "cmd": dry_cmd,
-                "args": dry_args,
-            }
-            if st["continue_on_error"]:
-                item["continue_on_error"] = True
-            for ak in _BATCH_ASSERT_STR_KEYS:
-                if dry_asserts[ak] is not None:
-                    item[ak] = dry_asserts[ak]
-            if st["assert_ok"] is not None:
-                item["assert_ok"] = st["assert_ok"]
-            plan.append(item)
+        plan = _batch_dry_run_steps(steps, vars_map, secret_values)
         out = {
             "ok": True,
             "dry_run": True,
@@ -5524,28 +6349,62 @@ def _execute_batch(args, raw_steps, from_record_path=None, stdin_used=False):
         print(json.dumps(_redact_secret_obj(out, secret_values, exact_short=secret_values), ensure_ascii=False))
         return
 
-    t_batch_start = time.monotonic()
-    results = []
-    failed_step = None
-    failed_reason = None
-    last_title = ""
-    last_url = ""
+    state = {
+        "t_start": time.monotonic(),
+        "all_results": [],
+        "top_results": [],
+        "last_leaf": None,
+        "last_top_ok": False,
+        "substeps_used": 0,
+        "budget_exceeded": False,
+        "timed_out": False,
+        "failed_step": None,
+        "failed_reason": None,
+        "last_title": "",
+        "last_url": "",
+    }
 
-    for st in steps:
-        elapsed = time.monotonic() - t_batch_start
+    def _record_entry(entry, depth, is_leaf=False):
+        state["all_results"].append(entry)
+        if depth == 0:
+            state["top_results"].append(entry)
+        if is_leaf:
+            state["last_leaf"] = entry
+
+    def _make_base_entry(n, cmd, depth, loop_iter):
+        entry = {"n": n, "cmd": cmd, "ok": True, "ms": 0}
+        if depth > 0:
+            entry["depth"] = depth
+        if loop_iter is not None:
+            entry["iteration"] = loop_iter
+        return entry
+
+    def _check_guards(st, depth, loop_iter):
+        elapsed = time.monotonic() - state["t_start"]
         if elapsed >= args.timeout:
-            step_res = {
-                "n": st["n"],
-                "cmd": st["cmd"],
-                "ok": False,
-                "ms": 0,
-                "summary": {"ok": False, "error": f"batch timeout ({args.timeout}s) tras {round(elapsed, 2)}s"},
-            }
-            results.append(step_res)
-            if failed_step is None:
-                failed_step = st["n"]
-            break
+            entry = _make_base_entry(st["n"], st["cmd"], depth, loop_iter)
+            entry["ok"] = False
+            entry["summary"] = {"ok": False, "error": f"batch timeout ({args.timeout}s) tras {round(elapsed, 2)}s"}
+            _record_entry(entry, depth)
+            state["timed_out"] = True
+            if depth == 0 and state["failed_step"] is None:
+                state["failed_step"] = st["n"]
+            return False
+        if depth >= 1:
+            state["substeps_used"] += 1
+            if state["substeps_used"] > _BATCH_SUBSTEP_BUDGET:
+                msg = f"sub-step budget exceeded (max {_BATCH_SUBSTEP_BUDGET})"
+                entry = _make_base_entry(st["n"], st["cmd"], depth, loop_iter)
+                entry["ok"] = False
+                entry["summary"] = {"ok": False, "error": msg}
+                _record_entry(entry, depth)
+                state["budget_exceeded"] = True
+                if state["failed_reason"] is None:
+                    state["failed_reason"] = msg
+                return False
+        return True
 
+    def _run_leaf_step(st, depth, loop_values, loop_iter):
         t_step = time.monotonic()
         step_cmd, env_args, env_asserts, step_secrets = _batch_expand_step_env(
             st["raw"],
@@ -5553,16 +6412,18 @@ def _execute_batch(args, raw_steps, from_record_path=None, stdin_used=False):
             vars_map,
             redact_secrets=False,
             secret_values=secret_values,
+            loop_vars=set(loop_values.keys()),
+            loop_values=loop_values,
         )
         all_secrets = secret_values | step_secrets
 
-        effective_args, var_err = _batch_subst_vars(env_args, results)
+        effective_args, var_err = _batch_subst_vars(env_args, state["top_results"], prev_entry=state["last_leaf"])
         step_parsed = None
         pre_err = None
         if var_err is not None:
             pre_err = {"error": var_err}
         else:
-            if effective_args != st["args"] or step_cmd != st["cmd"] or step_secrets:
+            if loop_values or effective_args != st["args"] or step_cmd != st["cmd"] or step_secrets:
                 err_buf = io.StringIO()
                 out_buf = io.StringIO()
                 try:
@@ -5629,12 +6490,12 @@ def _execute_batch(args, raw_steps, from_record_path=None, stdin_used=False):
             raw_step_ok = bool(summary.get("ok", False)) and (step_code == 0)
 
         if isinstance(summary.get("title"), str):
-            last_title = summary["title"]
+            state["last_title"] = summary["title"]
         if isinstance(summary.get("url"), str):
-            last_url = summary["url"]
+            state["last_url"] = summary["url"]
 
         eval_st = {**st, **env_asserts}
-        step_ok, assert_reason = _batch_eval_asserts(eval_st, summary, raw_step_ok, last_url)
+        step_ok, assert_reason = _batch_eval_asserts(eval_st, summary, raw_step_ok, state["last_url"])
         if assert_reason is not None:
             assert_reason = _redact_secret_text(assert_reason, all_secrets, exact_short=step_secrets)
             summary["ok"] = False
@@ -5644,38 +6505,228 @@ def _execute_batch(args, raw_steps, from_record_path=None, stdin_used=False):
         elif st.get("assert_ok") is False and not raw_step_ok:
             summary["ok"] = True
 
-        step_entry = {
-            "n": st["n"],
-            "cmd": step_cmd,
-            "ok": step_ok,
-            "ms": step_ms,
-            "summary": summary,
-        }
+        step_entry = _make_base_entry(st["n"], step_cmd, depth, loop_iter)
+        step_entry["ok"] = step_ok
+        step_entry["ms"] = step_ms
+        step_entry["summary"] = summary
         if assert_reason is not None:
             step_entry["reason"] = assert_reason
-        results.append(step_entry)
+        _record_entry(step_entry, depth, is_leaf=True)
+        if depth == 0:
+            state["last_top_ok"] = step_ok
         if not step_ok:
-            if failed_step is None:
-                failed_step = st["n"]
-                if assert_reason is not None:
-                    failed_reason = assert_reason
-            if not st["continue_on_error"]:
+            if depth == 0 and state["failed_step"] is None:
+                state["failed_step"] = st["n"]
+            if state["failed_reason"] is None and assert_reason is not None:
+                state["failed_reason"] = assert_reason
+        return step_ok
+
+    def _run_if_step(st, depth, loop_values, loop_iter):
+        t_ctrl = time.monotonic()
+        if_entry = _make_base_entry(st["n"], "if", depth, loop_iter)
+        if_entry["branch"] = "else"
+        if_entry["evaluated"] = ""
+        if_entry["summary"] = {}
+        _record_entry(if_entry, depth)
+
+        cond, eval_label, eval_err = _eval_control_expr(
+            st["if"], vars_map, loop_values, state["last_top_ok"], secret_values=secret_values,
+        )
+        if_entry["evaluated"] = eval_label
+        if eval_err is not None:
+            if_entry["ok"] = False
+            if_entry["ms"] = int(round((time.monotonic() - t_ctrl) * 1000))
+            if_entry["summary"] = _batch_cap_summary({"ok": False, "error": eval_err})
+            if depth == 0:
+                state["last_top_ok"] = False
+                if state["failed_step"] is None:
+                    state["failed_step"] = st["n"]
+            return False
+
+        branch_name = "then" if cond else "else"
+        branch_steps = st["then"] if cond else (st["else"] or [])
+        if_entry["branch"] = branch_name
+
+        branch_ok, _aborted = _exec_block(branch_steps, depth + 1, loop_values, loop_iter=loop_iter)
+        if_entry["ok"] = branch_ok
+        if_entry["ms"] = int(round((time.monotonic() - t_ctrl) * 1000))
+        if_entry["summary"] = _batch_cap_summary({
+            "ok": branch_ok,
+            "branch": branch_name,
+            "evaluated": eval_label,
+            "steps": len(branch_steps),
+        })
+        if depth == 0:
+            state["last_top_ok"] = branch_ok
+            if not branch_ok and state["failed_step"] is None:
+                state["failed_step"] = st["n"]
+        return branch_ok
+
+    def _run_foreach_step(st, depth, loop_values, loop_iter):
+        t_ctrl = time.monotonic()
+        fe_entry = _make_base_entry(st["n"], "foreach", depth, loop_iter)
+        fe_entry["iterations"] = 0
+        fe_entry["failed_iteration"] = None
+        fe_entry["summary"] = {}
+        _record_entry(fe_entry, depth)
+
+        all_items, coll_err = _resolve_foreach_items(st, vars_map, loop_values)
+        if coll_err is not None:
+            fe_entry["ok"] = False
+            fe_entry["ms"] = int(round((time.monotonic() - t_ctrl) * 1000))
+            fe_entry["summary"] = _batch_cap_summary({"ok": False, "error": coll_err})
+            if depth == 0:
+                state["last_top_ok"] = False
+                if state["failed_step"] is None:
+                    state["failed_step"] = st["n"]
+            return False
+
+        items = all_items[:st["max"]]
+        truncated = len(all_items) > st["max"]
+        loop_ok = True
+        for idx0, item_val in enumerate(items):
+            k = idx0 + 1
+            child_loop_values = dict(loop_values)
+            child_loop_values[st["as"]] = item_val
+            child_loop_values["index"] = str(idx0)
+            iter_ok, _iter_aborted = _exec_block(st["do"], depth + 1, child_loop_values, loop_iter=k)
+            fe_entry["iterations"] = k
+            if not iter_ok:
+                loop_ok = False
+                if fe_entry["failed_iteration"] is None:
+                    fe_entry["failed_iteration"] = k
+                if state["timed_out"] or state["budget_exceeded"] or not st["continue_on_error"]:
+                    break
+
+        fe_entry["ok"] = loop_ok
+        fe_entry["ms"] = int(round((time.monotonic() - t_ctrl) * 1000))
+        fe_entry["summary"] = _batch_cap_summary({
+            "ok": loop_ok,
+            "iterations": fe_entry["iterations"],
+            "failed_iteration": fe_entry["failed_iteration"],
+            **({"truncated": True, "total": len(all_items)} if truncated else {}),
+        })
+        if depth == 0:
+            state["last_top_ok"] = loop_ok
+            if not loop_ok and state["failed_step"] is None:
+                state["failed_step"] = st["n"]
+        return loop_ok
+
+    def _run_while_step(st, depth, loop_values, loop_iter):
+        t_ctrl = time.monotonic()
+        wh_entry = _make_base_entry(st["n"], "while", depth, loop_iter)
+        wh_entry["iterations"] = 0
+        wh_entry["failed_iteration"] = None
+        wh_entry["capped"] = False
+        wh_entry["summary"] = {}
+        _record_entry(wh_entry, depth)
+
+        loop_ok = True
+        eval_failed = False
+        stopped_by_cond = False
+        for k in range(1, st["max"] + 1):
+            elapsed = time.monotonic() - state["t_start"]
+            if elapsed >= args.timeout:
+                state["timed_out"] = True
+                loop_ok = False
+                wh_entry["summary"] = {"ok": False, "error": f"batch timeout ({args.timeout}s) tras {round(elapsed, 2)}s"}
                 break
 
-    if not last_title and not last_url:
+            cond, _eval_label, eval_err = _eval_control_expr(
+                st["while"], vars_map, loop_values, state["last_top_ok"], secret_values=secret_values,
+            )
+            if eval_err is not None:
+                loop_ok = False
+                eval_failed = True
+                wh_entry["summary"] = _batch_cap_summary({"ok": False, "error": eval_err})
+                break
+            if not cond:
+                stopped_by_cond = True
+                break
+
+            iter_ok, _iter_aborted = _exec_block(st["do"], depth + 1, loop_values, loop_iter=k)
+            wh_entry["iterations"] = k
+            if not iter_ok:
+                loop_ok = False
+                if wh_entry["failed_iteration"] is None:
+                    wh_entry["failed_iteration"] = k
+                if state["timed_out"] or state["budget_exceeded"] or not st["continue_on_error"]:
+                    break
+
+        if (
+            not stopped_by_cond
+            and not eval_failed
+            and not state["timed_out"]
+            and not state["budget_exceeded"]
+            and wh_entry["iterations"] == st["max"]
+            and (loop_ok or st["continue_on_error"])
+        ):
+            still_true, _lbl, eval_err = _eval_control_expr(
+                st["while"], vars_map, loop_values, state["last_top_ok"], secret_values=secret_values,
+            )
+            if eval_err is not None:
+                loop_ok = False
+                eval_failed = True
+                wh_entry["summary"] = _batch_cap_summary({"ok": False, "error": eval_err})
+            elif still_true:
+                wh_entry["capped"] = True
+
+        wh_entry["ok"] = loop_ok
+        wh_entry["ms"] = int(round((time.monotonic() - t_ctrl) * 1000))
+        if not eval_failed and not state["timed_out"]:
+            wh_entry["summary"] = _batch_cap_summary({
+                "ok": loop_ok,
+                "iterations": wh_entry["iterations"],
+                "failed_iteration": wh_entry["failed_iteration"],
+                "capped": wh_entry["capped"],
+            })
+        if depth == 0:
+            state["last_top_ok"] = loop_ok
+            if not loop_ok and state["failed_step"] is None:
+                state["failed_step"] = st["n"]
+        return loop_ok
+
+    def _exec_block(block_steps, depth, loop_values, loop_iter=None):
+        block_ok = True
+        for st in block_steps:
+            if not _check_guards(st, depth, loop_iter):
+                return False, True
+            kind = st["kind"]
+            if kind == "if":
+                step_ok = _run_if_step(st, depth, loop_values, loop_iter)
+            elif kind == "foreach":
+                step_ok = _run_foreach_step(st, depth, loop_values, loop_iter)
+            elif kind == "while":
+                step_ok = _run_while_step(st, depth, loop_values, loop_iter)
+            else:
+                step_ok = _run_leaf_step(st, depth, loop_values, loop_iter)
+            if not step_ok:
+                block_ok = False
+                if state["timed_out"] or state["budget_exceeded"] or not st["continue_on_error"]:
+                    return False, True
+        return block_ok, False
+
+    _exec_block(steps, depth=0, loop_values={})
+
+    if not state["last_title"] and not state["last_url"]:
         snap = _read_json(_snap_path(), {})
         if isinstance(snap, dict):
-            last_title = str(snap.get("title", "") or "")
-            last_url = str(snap.get("url", "") or "")
+            state["last_title"] = str(snap.get("title", "") or "")
+            state["last_url"] = str(snap.get("url", "") or "")
 
-    all_ok = all(r["ok"] for r in results) and (len(results) == len(steps))
+    all_ok = (
+        all(r["ok"] for r in state["top_results"])
+        and len(state["top_results"]) == len(steps)
+        and not state["budget_exceeded"]
+        and not state["timed_out"]
+    )
     out = {
         "ok": all_ok,
-        "steps": results,
-        "failed_step": failed_step,
-        **({"reason": failed_reason} if failed_reason is not None else {}),
-        "title": last_title,
-        "url": last_url,
+        "steps": state["all_results"],
+        "failed_step": state["failed_step"],
+        **({"reason": state["failed_reason"]} if state["failed_reason"] is not None else {}),
+        "title": state["last_title"],
+        "url": state["last_url"],
     }
     print(json.dumps(_redact_secret_obj(out, secret_values, exact_short=secret_values), ensure_ascii=False))
     if not all_ok:

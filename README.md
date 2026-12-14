@@ -285,6 +285,54 @@ python3 hb.py plan run login-tpl --var PASS="$TEST_PASS" --dry-run
 python3 hb.py plan run login-tpl --var USER=tomsmith --var PASS="$TEST_PASS"
 ```
 
+#### Control flow inside `batch` (`if` / `foreach` / `while`)
+
+`hb batch` also supports guarded branching and bounded loops inside the same `steps` array so multi-page flows run in one call without per-step model turns:
+
+- **Conditional (`if`):** `{"if": EXPR, "then": [steps...], "else": [steps...]}` (`else` optional).
+  - Supported `EXPR` strings (validated before execution; unknown expressions fail with exit `2`):
+    `url_contains:<s>`, `url_is:<s>`, `title_contains:<s>`, `page_contains:<s>`, `page_not_contains:<s>`, `var_set:<NAME>`, `var_is:<NAME>=<val>`, `prev_ok` (previous top-level step `ok`).
+  - Live page/URL/title checks evaluate via CDP (`Runtime.evaluate`). Envelope logs `{n, cmd: "if", ok, branch: "then"|"else", evaluated}` and flattens executed sub-steps inline with `"depth": 1`. A failing nested step fails the `if` step (respecting nested `continue_on_error`).
+- **Loop over collection (`foreach`):** `{"foreach": COLLECTION, "as": "item", "do": [steps...], "max": 20}` (optional `"filter"` / `"all": true` for `links`).
+  - Collection forms:
+    - `"links"` — deduplicated `a[href]` URLs from the latest `main`/`article` snapshot (`same_host` by default unless `"all": true`; optional `"filter": "<substring>"`).
+    - `"refs:<substring>"` — snapshot elements whose `name` contains `<substring>` (**snapshot is read/captured once before the loop and refs are frozen**, so in-loop navigations/clicks do not mutate the iteration list).
+    - `"list:<json-array-literal>"` — e.g. `list:["https://a","https://b"]`.
+    - `"${ITEMS}"` — plan variable parsed as JSON array if it starts with `[` and parses as a list, otherwise split by `,`.
+  - Inside `do`, `${item}`, `${item.href}`, `${item.text}`, `${item.ref}`, and `${index}` (0-based) are available (`iteration` in the envelope is 1-based). Stops on first failing iteration unless `"continue_on_error": true` is set on `foreach`.
+- **Bounded loop (`while`):** `{"while": EXPR, "do": [steps...], "max": 5}` (same `EXPR` forms as `if`).
+  - Re-evaluates `EXPR` before each round; the body must change page/var state to terminate early. If `max` iterations finish without `EXPR` turning false, the step completes with `ok: true` and `"capped": true`.
+- **Dry-run tree:** `hb batch --dry-run` prints the expanded control tree with `"dynamic": true` on control nodes (without unrolling `foreach` collections, which are resolved at runtime) and catches validation errors (`unknown expr`, `depth > 3`, `max > cap`, nested banned commands) with exit `2` before execution.
+
+Example 5 — Visit matching History links and collect titles (`history-links.json`):
+
+```json
+[
+  {"cmd": "navigate", "args": ["https://en.wikipedia.org/wiki/Web_browser"]},
+  {
+    "foreach": "links",
+    "filter": "History",
+    "max": 5,
+    "as": "link",
+    "do": [
+      {"cmd": "navigate", "args": ["${link.href}"]},
+      {"cmd": "js", "args": ["document.title"]}
+    ]
+  }
+]
+```
+
+**Control-flow guards:**
+
+| Guard | Default | Hard cap / Limit | On violation |
+|---|---|---|---|
+| `foreach` iterations (`max`) | `20` | `50` | Exit `2` before execution |
+| `while` iterations (`max`) | `5` | `20` (reaches cap → `ok: true, capped: true`) | Exit `2` before execution |
+| Nesting depth (`if`/`foreach`/`while`) | `0` (top-level) | `3` nested levels (`depth: 1..3`) | Exit `2` before execution |
+| Total executed sub-steps | — | `500` sub-steps per `batch` run | Aborts loop (`ok: false`, exit `1`) |
+| Global wall-clock budget (`--timeout`) | `120` s | User-configured `--timeout` | Aborts batch (`ok: false`, exit `1`) |
+| Banned commands nested (`batch`, `plan`, `replay`, `record start/stop/replay`, `_collector`) | — | Disallowed at any depth | Exit `2` when nested (before execution) |
+
 `hb route "<task>"` gives a deterministic heuristic recommendation (`hb`, `harness`, or `either`):
 
 | Scenario / Model | Recommended | Why |

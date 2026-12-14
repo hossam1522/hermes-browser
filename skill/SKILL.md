@@ -167,6 +167,11 @@ Ejemplo completo de login con `@refs` simbólicas y `assert_*` (`plan.json`):
     - Secretos (`PASS|SECRET|TOKEN|KEY|AUTH`, insensible a mayúsculas) se redactan como `"***"` en `--dry-run`, resúmenes y errores; pasa los secretos desde el entorno del llamador vía `--var PASS="$MI_PASS"` (o `--vars-file` fuera del plan):
       `hb plan save login-tpl login.json` → `hb plan run login-tpl --var URL=https://the-internet.herokuapp.com/login --var USER=tomsmith --var PASS="$TEST_PASS"` → `hb plan list` / `show` / `rm`.
     - Para convertir una grabación paso a paso directamente a plan guardado: `hb plan save-record mi-plan mi-rec` (falla explícitamente si la grabación incluye un `batch`; trata como secreto cualquier grabación hecha con valores literales sensibles).
+18. **Planes multipágina con control de flujo (`if` / `foreach` / `while`):**
+    - Ramifica en vivo con `{"if": "<expr>", "then": [...], "else": [...]}` (`url_contains:<s>`, `url_is:<s>`, `title_contains:<s>`, `page_contains:<s>`, `page_not_contains:<s>`, `var_set:<NAME>`, `var_is:<NAME>=<val>`, `prev_ok`).
+    - Itera con `{"foreach": "<coleccion>", "as": "item", "do": [...], "max": 20}`: `"links"` (mismo host por defecto salvo `"all": true`; admite `"filter": "<substr>"`), `"refs:<substr>"`, `"list:[...]"`, o `"${ITEMS}"` (array JSON o separado por comas). Dentro de `do` usa `${item}`, `${item.href}`, `${item.text}`, `${item.ref}` y `${index}`.
+    - Bucle acotado: `{"while": "<expr>", "do": [...], "max": 5}` (si llega a `max` sin que `<expr>` pase a falso, termina con `ok: true` y `"capped": true`).
+    - **Advertencias y límites:** en `foreach` con `"refs:<substr>"` el snapshot se congela una sola vez antes de empezar el bucle (no re-descubre refs nuevas en cada vuelta); `while` necesita que el cuerpo cambie la página o variable para terminar antes del tope; topes duros: `foreach` max `50`, `while` max `20`, profundidad de anidamiento max `3`, presupuesto de `500` sub-pasos por ejecución y `--timeout` global. Errores de validación (`expr` desconocida, `depth > 3`, `max` sobre tope, comandos prohibidos anidados) fallan antes de ejecutar con código `2` (también en `--dry-run`).
 
 ## Cuándo NO usarlo
 
