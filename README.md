@@ -64,8 +64,8 @@ auto-snapshot and report the new title/URL).
 
 ## Hermes Agent skill
 
-`skill/` contains a ready-to-install Hermes skill (`SKILL.md` wraps the CLI as
-`/opt/data/browser/hb.py` inside the container; adjust the path to your deployment).
+`skill/` contains a ready-to-install Hermes skill (`SKILL.md` shows the container layout
+used in production — `/opt/data/browser/hb.py`, CDP `9224` — adjust paths to your deployment).
 With the skill loaded, the agent drives pages by ref instead of writing per-page code —
 which is what lets a cheap fast model (e.g. `gpt-6-luna` on OpenCode Go) handle browser
 work that previously needed a frontier model.
