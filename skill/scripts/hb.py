@@ -73,6 +73,10 @@ def _record_active_path():
     return _records_dir() / ".active"
 
 
+def _plans_dir():
+    return _state_dir() / "plans"
+
+
 def _trace_active_path():
     return _state_dir() / "trace_active.json"
 
@@ -4328,7 +4332,7 @@ class _TeeStream:
 
 _BATCH_MAX_STEPS = 50
 _BATCH_SUMMARY_CAP = 600
-_BATCH_BANNED_CMDS = frozenset({"batch", "_collector", "replay"})
+_BATCH_BANNED_CMDS = frozenset({"batch", "_collector", "replay", "plan"})
 _BATCH_SKIP_KEYS = frozenset({
     "elements", "nodes", "entries", "requests", "cookies",
     "local", "session", "postData", "body", "headers",
@@ -4340,15 +4344,314 @@ _BATCH_SINGLE_REF_CMDS = frozenset({
     "options", "choose", "press", "hover", "upload", "attr", "tap", "swipe",
 })
 _BATCH_PAIR_REF_CMDS = frozenset({"drag", "touchmove"})
+_BATCH_ASSERT_STR_KEYS = (
+    "assert_url_contains",
+    "assert_text",
+    "assert_page_contains",
+    "assert_page_not_contains",
+    "assert_title_contains",
+)
 _REF_RE = re.compile(r"^e\d+$")
 _ROLE_HINT_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]*$")
 _VAR_REF_RE = re.compile(r"\$\$([A-Za-z0-9_.]+)|\$(prev|[1-9][0-9]*)\.([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)")
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SECRET_VAR_RE = re.compile(r"(?:PASS|SECRET|TOKEN|KEY|AUTH)", re.IGNORECASE)
+_PLAN_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 
-def _batch_err(msg, **extra):
+def _redact_secret_text(text, secret_values, exact_short=None):
+    """Replace secret values with '***' in printed errors or redacted summaries."""
+    if not isinstance(text, str) or not text or not secret_values:
+        return text
+    out = text
+    for sv in sorted(secret_values, key=len, reverse=True):
+        if not sv:
+            continue
+        if len(sv) >= 3:
+            out = out.replace(sv, "***")
+        elif exact_short and sv in exact_short:
+            out = re.sub(r"(?<=['\"\s=:])" + re.escape(sv) + r"(?=['\"\s,;]|$)", "***", out)
+    return out
+
+
+def _redact_secret_obj(obj, secret_values, exact_short=None):
+    """Recursively redact secret values across strings in dicts and lists."""
+    if not secret_values:
+        return obj
+    if isinstance(obj, str):
+        return _redact_secret_text(obj, secret_values, exact_short=exact_short)
+    if isinstance(obj, list):
+        return [_redact_secret_obj(v, secret_values, exact_short=exact_short) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _redact_secret_obj(v, secret_values, exact_short=exact_short) for k, v in obj.items()}
+    return obj
+
+
+def _batch_err(msg, exit_code=1, secret_values=None, **extra):
+    if secret_values:
+        msg = _redact_secret_text(msg, secret_values, exact_short=secret_values)
+        extra = _redact_secret_obj(extra, secret_values, exact_short=secret_values)
     out = {"ok": False, "error": msg, **extra}
     print(json.dumps(out, ensure_ascii=False))
-    sys.exit(1)
+    sys.exit(exit_code)
+
+
+def _validate_plan_name(name):
+    """Validate reusable plan name against [a-zA-Z0-9_-]{1,64} (no traversal)."""
+    if (
+        not isinstance(name, str)
+        or ".." in name
+        or "/" in name
+        or "\\" in name
+        or not _PLAN_NAME_RE.match(name)
+    ):
+        _batch_err(f"nombre de plan invalido (usa [a-zA-Z0-9_-]{{1,64}}): {name}")
+    return name
+
+
+def _coerce_var_value(key, val):
+    """Coerce scalar JSON value from --vars-file to string."""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    if val is None:
+        return ""
+    _batch_err(f"--vars-file debe ser un objeto plano; clave '{key}' no es escalar ({type(val).__name__})")
+
+
+def _load_batch_vars(vars_cli=None, vars_file=None, use_env=False, stdin_used=False):
+    """Load variables with priority: --var > --vars-file > process env (if --env)."""
+    file_vars = {}
+    if vars_file is not None:
+        if vars_file == "-":
+            if stdin_used:
+                _batch_err("no se puede usar '-' para el plan y --vars-file a la vez")
+            raw_txt = sys.stdin.read()
+        else:
+            vf = Path(vars_file)
+            if not vf.is_file():
+                _batch_err(f"archivo --vars-file no encontrado: {vars_file}")
+            raw_txt = vf.read_text(encoding="utf-8")
+        try:
+            data = json.loads(raw_txt)
+        except json.JSONDecodeError as e:
+            _batch_err(f"JSON invalido en --vars-file: {e}")
+        if not isinstance(data, dict):
+            _batch_err("--vars-file debe contener un objeto JSON plano")
+        for k, v in data.items():
+            if not isinstance(k, str) or not _ENV_VAR_NAME_RE.match(k):
+                _batch_err(f"nombre de variable invalido en --vars-file: {k}")
+            file_vars[k] = _coerce_var_value(k, v)
+
+    cli_vars = {}
+    for item in (vars_cli or []):
+        if "=" not in item:
+            _batch_err(f"--var invalido (espera NAME=value): {item}")
+        k, v = item.split("=", 1)
+        if not _ENV_VAR_NAME_RE.match(k):
+            _batch_err(f"nombre de variable invalido en --var: {k}")
+        cli_vars[k] = v
+
+    vars_map = dict(os.environ) if use_env else {}
+    vars_map.update(file_vars)
+    vars_map.update(cli_vars)
+
+    secret_values = set()
+    for src in (file_vars, cli_vars):
+        for k, v in src.items():
+            if _SECRET_VAR_RE.search(k) and isinstance(v, str) and v != "":
+                secret_values.add(v)
+    return vars_map, secret_values
+
+
+def _subst_template_str(
+    text,
+    vars_map,
+    redact_secrets=False,
+    missing_out=None,
+    used_secrets_out=None,
+    placeholder_missing=None,
+):
+    """Expand ${NAME} and ${NAME:-default} with $${NAME} escape; return (result, error_or_none)."""
+    if not isinstance(text, str) or "$" not in text:
+        return text, None
+
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] != "$":
+            nxt = text.find("$", i)
+            if nxt == -1:
+                out.append(text[i:])
+                break
+            out.append(text[i:nxt])
+            i = nxt
+            continue
+
+        if text.startswith("$$${", i):
+            out.append("$")
+            i += 2
+            continue
+        if text.startswith("$${", i):
+            out.append("${")
+            i += 3
+            continue
+        if text.startswith("${", i):
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if text[j] == "{":
+                    depth += 1
+                elif text[j] == "}":
+                    depth -= 1
+                j += 1
+            if depth != 0:
+                return None, "unclosed '${' in variable expression"
+
+            inner = text[i + 2 : j - 1]
+            if ":-" in inner:
+                name, default_val = inner.split(":-", 1)
+            else:
+                name, default_val = inner, None
+            if not _ENV_VAR_NAME_RE.match(name):
+                return None, f"invalid variable syntax: ${{{inner}}}"
+
+            is_secret = bool(_SECRET_VAR_RE.search(name))
+            if name in vars_map:
+                val = vars_map[name]
+                if is_secret and used_secrets_out is not None and val != "":
+                    used_secrets_out.add(val)
+                out.append("***" if (redact_secrets and is_secret) else val)
+            elif default_val is not None:
+                if is_secret and used_secrets_out is not None and default_val != "":
+                    used_secrets_out.add(default_val)
+                out.append("***" if (redact_secrets and is_secret) else default_val)
+            else:
+                if missing_out is not None and name not in missing_out:
+                    missing_out.append(name)
+                if placeholder_missing is not None:
+                    out.append(placeholder_missing)
+                else:
+                    out.append(f"${{{inner}}}")
+            i = j
+            continue
+
+        out.append("$")
+        i += 1
+
+    return "".join(out), None
+
+
+def _batch_preflight_vars(raw_steps, vars_map, secret_values, allow_missing=False):
+    """Scan entire plan for ${...} syntax errors and missing required variables before step 1."""
+    if not isinstance(raw_steps, list):
+        _batch_err("batch espera un array JSON de pasos", secret_values=secret_values)
+    if len(raw_steps) > _BATCH_MAX_STEPS:
+        _batch_err(f"demasiados pasos ({len(raw_steps)} > {_BATCH_MAX_STEPS})", secret_values=secret_values)
+
+    missing = []
+    for idx, item in enumerate(raw_steps, start=1):
+        if not isinstance(item, dict):
+            continue
+        to_scan = []
+        if isinstance(item.get("run"), str):
+            to_scan.append(item["run"])
+        if isinstance(item.get("cmd"), str):
+            to_scan.append(item["cmd"])
+        raw_args = item.get("args")
+        if isinstance(raw_args, list):
+            for a in raw_args:
+                if a is not None and not isinstance(a, (dict, list)):
+                    to_scan.append(str(a))
+        for ak in _BATCH_ASSERT_STR_KEYS:
+            if isinstance(item.get(ak), str):
+                to_scan.append(item[ak])
+
+        for s in to_scan:
+            _res, err = _subst_template_str(
+                s,
+                vars_map,
+                missing_out=missing,
+                used_secrets_out=secret_values,
+            )
+            if err is not None:
+                _batch_err(f"paso {idx}: {err}", step=idx, secret_values=secret_values)
+
+    if missing and not allow_missing:
+        _batch_err(
+            f"missing vars: [{','.join(missing)}]",
+            exit_code=2,
+            secret_values=secret_values,
+            missing=missing,
+        )
+
+
+def _batch_expand_step_env(
+    item,
+    idx,
+    vars_map,
+    redact_secrets=False,
+    placeholder_missing=None,
+    secret_values=None,
+):
+    """Expand ${VAR} in a step's run/cmd/args/assert fields; returns (cmd, step_args, asserts, step_secrets)."""
+    step_secrets = set()
+
+    def _sub(s):
+        res, err = _subst_template_str(
+            s,
+            vars_map,
+            redact_secrets=redact_secrets,
+            used_secrets_out=step_secrets,
+            placeholder_missing=placeholder_missing,
+        )
+        if err is not None:
+            _batch_err(f"paso {idx}: {err}", step=idx, secret_values=secret_values)
+        return res
+
+    if "run" in item:
+        run_str = item.get("run")
+        if not isinstance(run_str, str) or not run_str.strip():
+            _batch_err(f"paso {idx} tiene 'run' vacio o invalido", step=idx, secret_values=secret_values)
+        expanded_run = _sub(run_str)
+        try:
+            tokens = shlex.split(expanded_run)
+        except ValueError as e:
+            _batch_err(f"paso {idx} error shlex en 'run': {e}", step=idx, secret_values=secret_values)
+        if not tokens:
+            _batch_err(f"paso {idx} 'run' vacio", step=idx, secret_values=secret_values)
+        cmd = tokens[0]
+        step_args = tokens[1:]
+    elif "cmd" in item:
+        raw_cmd = item.get("cmd")
+        if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+            _batch_err(f"paso {idx} tiene 'cmd' vacio o invalido", step=idx, secret_values=secret_values)
+        cmd = _sub(raw_cmd).strip()
+        raw_args = item.get("args", [])
+        if raw_args is None:
+            raw_args = []
+        if not isinstance(raw_args, list):
+            _batch_err(f"paso {idx} ({cmd}) 'args' debe ser una lista", step=idx, cmd=cmd, secret_values=secret_values)
+        step_args = []
+        for a in raw_args:
+            if a is None or isinstance(a, (dict, list)):
+                _batch_err(f"paso {idx} ({cmd}) argumento invalido en 'args'", step=idx, cmd=cmd, secret_values=secret_values)
+            step_args.append(_sub(str(a)))
+    else:
+        _batch_err(f"paso {idx} debe incluir 'cmd' o 'run'", step=idx, secret_values=secret_values)
+
+    asserts = {}
+    for ak in _BATCH_ASSERT_STR_KEYS:
+        av = item.get(ak)
+        if av is not None and not isinstance(av, str):
+            _batch_err(f"paso {idx} ({cmd}) '{ak}' debe ser string", step=idx, cmd=cmd, secret_values=secret_values)
+        asserts[ak] = _sub(av) if isinstance(av, str) else None
+
+    return cmd, step_args, asserts, step_secrets
 
 
 def _el_matches_role(el, role_hint):
@@ -4909,55 +5212,43 @@ def _batch_steps_from_record(target):
     return raw_steps, rec_file
 
 
-def _batch_parse_steps(raw_steps, parser, sub):
+def _batch_parse_steps(
+    raw_steps,
+    parser,
+    sub,
+    vars_map=None,
+    placeholder_missing=None,
+    secret_values=None,
+):
     if not isinstance(raw_steps, list):
-        _batch_err("batch espera un array JSON de pasos")
+        _batch_err("batch espera un array JSON de pasos", secret_values=secret_values)
     if len(raw_steps) > _BATCH_MAX_STEPS:
-        _batch_err(f"demasiados pasos ({len(raw_steps)} > {_BATCH_MAX_STEPS})")
+        _batch_err(f"demasiados pasos ({len(raw_steps)} > {_BATCH_MAX_STEPS})", secret_values=secret_values)
 
-    valid_cmds = sorted(k for k in sub.choices.keys() if k not in ("batch", "_collector"))
+    vars_map = vars_map or {}
+    valid_cmds = sorted(k for k in sub.choices.keys() if k not in ("batch", "_collector", "plan"))
     normalized = []
 
     for idx, item in enumerate(raw_steps, start=1):
         if not isinstance(item, dict):
-            _batch_err(f"paso {idx} debe ser un objeto JSON", step=idx)
+            _batch_err(f"paso {idx} debe ser un objeto JSON", step=idx, secret_values=secret_values)
         if "run" in item and "cmd" in item:
-            _batch_err(f"paso {idx} no puede incluir 'cmd' y 'run' a la vez", step=idx)
+            _batch_err(f"paso {idx} no puede incluir 'cmd' y 'run' a la vez", step=idx, secret_values=secret_values)
 
-        if "run" in item:
-            run_str = item.get("run")
-            if not isinstance(run_str, str) or not run_str.strip():
-                _batch_err(f"paso {idx} tiene 'run' vacio o invalido", step=idx)
-            try:
-                tokens = shlex.split(run_str)
-            except ValueError as e:
-                _batch_err(f"paso {idx} error shlex en 'run': {e}", step=idx)
-            if not tokens:
-                _batch_err(f"paso {idx} 'run' vacio", step=idx)
-            cmd = tokens[0]
-            step_args = tokens[1:]
-        elif "cmd" in item:
-            raw_cmd = item.get("cmd")
-            if not isinstance(raw_cmd, str) or not raw_cmd.strip():
-                _batch_err(f"paso {idx} tiene 'cmd' vacio o invalido", step=idx)
-            cmd = raw_cmd.strip()
-            raw_args = item.get("args", [])
-            if raw_args is None:
-                raw_args = []
-            if not isinstance(raw_args, list):
-                _batch_err(f"paso {idx} ({cmd}) 'args' debe ser una lista", step=idx, cmd=cmd)
-            step_args = []
-            for a in raw_args:
-                if a is None or isinstance(a, (dict, list)):
-                    _batch_err(f"paso {idx} ({cmd}) argumento invalido en 'args'", step=idx, cmd=cmd)
-                step_args.append(str(a))
-        else:
-            _batch_err(f"paso {idx} debe incluir 'cmd' o 'run'", step=idx)
+        cmd, step_args, asserts, step_secrets = _batch_expand_step_env(
+            item,
+            idx,
+            vars_map,
+            redact_secrets=False,
+            placeholder_missing=placeholder_missing,
+            secret_values=secret_values,
+        )
+        all_secrets = set(secret_values or ()) | step_secrets
 
         if cmd in _BATCH_BANNED_CMDS or (
             cmd == "record" and (not step_args or step_args[0] in ("start", "stop", "replay"))
         ):
-            _batch_err(f"comando prohibido en batch (paso {idx}): {cmd}", step=idx, cmd=cmd)
+            _batch_err(f"comando prohibido en batch (paso {idx}): {cmd}", step=idx, cmd=cmd, secret_values=all_secrets)
 
         if cmd not in sub.choices:
             _batch_err(
@@ -4965,26 +5256,12 @@ def _batch_parse_steps(raw_steps, parser, sub):
                 step=idx,
                 cmd=cmd,
                 valid_commands=valid_cmds,
+                secret_values=all_secrets,
             )
 
-        assert_url = item.get("assert_url_contains")
-        if assert_url is not None and not isinstance(assert_url, str):
-            _batch_err(f"paso {idx} ({cmd}) 'assert_url_contains' debe ser string", step=idx, cmd=cmd)
-        assert_text = item.get("assert_text")
-        if assert_text is not None and not isinstance(assert_text, str):
-            _batch_err(f"paso {idx} ({cmd}) 'assert_text' debe ser string", step=idx, cmd=cmd)
-        assert_page_contains = item.get("assert_page_contains")
-        if assert_page_contains is not None and not isinstance(assert_page_contains, str):
-            _batch_err(f"paso {idx} ({cmd}) 'assert_page_contains' debe ser string", step=idx, cmd=cmd)
-        assert_page_not_contains = item.get("assert_page_not_contains")
-        if assert_page_not_contains is not None and not isinstance(assert_page_not_contains, str):
-            _batch_err(f"paso {idx} ({cmd}) 'assert_page_not_contains' debe ser string", step=idx, cmd=cmd)
-        assert_title_contains = item.get("assert_title_contains")
-        if assert_title_contains is not None and not isinstance(assert_title_contains, str):
-            _batch_err(f"paso {idx} ({cmd}) 'assert_title_contains' debe ser string", step=idx, cmd=cmd)
         assert_ok = item.get("assert_ok")
         if assert_ok is not None and not isinstance(assert_ok, bool):
-            _batch_err(f"paso {idx} ({cmd}) 'assert_ok' debe ser boolean", step=idx, cmd=cmd)
+            _batch_err(f"paso {idx} ({cmd}) 'assert_ok' debe ser boolean", step=idx, cmd=cmd, secret_values=all_secrets)
 
         err_buf = io.StringIO()
         out_buf = io.StringIO()
@@ -4993,19 +5270,20 @@ def _batch_parse_steps(raw_steps, parser, sub):
                 parsed_args = parser.parse_args([cmd, *step_args])
         except SystemExit:
             msg = (err_buf.getvalue() or out_buf.getvalue() or f"argumentos invalidos en paso {idx}").strip()
-            _batch_err(f"paso {idx} ({cmd}): {msg}", step=idx, cmd=cmd)
+            _batch_err(f"paso {idx} ({cmd}): {msg}", step=idx, cmd=cmd, secret_values=all_secrets)
 
         normalized.append({
             "n": idx,
             "cmd": cmd,
             "args": step_args,
+            "raw": item,
             "parsed": parsed_args,
             "continue_on_error": bool(item.get("continue_on_error", False)),
-            "assert_url_contains": assert_url,
-            "assert_text": assert_text,
-            "assert_page_contains": assert_page_contains,
-            "assert_page_not_contains": assert_page_not_contains,
-            "assert_title_contains": assert_title_contains,
+            "assert_url_contains": asserts["assert_url_contains"],
+            "assert_text": asserts["assert_text"],
+            "assert_page_contains": asserts["assert_page_contains"],
+            "assert_page_not_contains": asserts["assert_page_not_contains"],
+            "assert_title_contains": asserts["assert_title_contains"],
             "assert_ok": assert_ok,
         })
 
@@ -5193,58 +5471,44 @@ def _batch_eval_asserts(st, summary, raw_step_ok, last_url):
     return effective_ok, None
 
 
-def cmd_batch(args):
-    sources = sum(1 for x in (args.steps, args.source, args.from_record) if x is not None)
-    if sources > 1:
-        _batch_err("usa solo uno de: <file.json>/'-', --steps, o --from-record")
-    if sources == 0:
-        _batch_err("indica <file.json>, '-' para stdin, --steps '<json>', o --from-record <name>")
-    if args.timeout <= 0:
-        _batch_err("--timeout debe ser mayor que 0")
-
-    from_record_path = None
-    if args.from_record is not None:
-        raw_steps, rec_file = _batch_steps_from_record(args.from_record)
-        from_record_path = str(rec_file)
-    else:
-        if args.steps is not None:
-            raw_text = args.steps
-        elif args.source == "-":
-            raw_text = sys.stdin.read()
-        else:
-            src_path = Path(args.source)
-            if not src_path.is_file():
-                _batch_err(f"archivo no encontrado: {args.source}")
-            raw_text = src_path.read_text(encoding="utf-8")
-
-        try:
-            raw_steps = json.loads(raw_text)
-        except json.JSONDecodeError as e:
-            _batch_err(f"JSON invalido: {e}")
+def _execute_batch(args, raw_steps, from_record_path=None, stdin_used=False):
+    vars_map, secret_values = _load_batch_vars(
+        vars_cli=getattr(args, "vars_cli", None),
+        vars_file=getattr(args, "vars_file", None),
+        use_env=bool(getattr(args, "use_env", False)),
+        stdin_used=stdin_used,
+    )
+    _batch_preflight_vars(raw_steps, vars_map, secret_values, allow_missing=False)
 
     parser, sub, dispatch = _build_parser()
-    steps = _batch_parse_steps(raw_steps, parser, sub)
+    steps = _batch_parse_steps(
+        raw_steps,
+        parser,
+        sub,
+        vars_map=vars_map,
+        secret_values=secret_values,
+    )
 
     if args.dry_run:
         plan = []
         for st in steps:
+            dry_cmd, dry_args, dry_asserts, _ = _batch_expand_step_env(
+                st["raw"],
+                st["n"],
+                vars_map,
+                redact_secrets=True,
+                secret_values=secret_values,
+            )
             item = {
                 "n": st["n"],
-                "cmd": st["cmd"],
-                "args": st["args"],
+                "cmd": dry_cmd,
+                "args": dry_args,
             }
             if st["continue_on_error"]:
                 item["continue_on_error"] = True
-            if st["assert_url_contains"] is not None:
-                item["assert_url_contains"] = st["assert_url_contains"]
-            if st["assert_text"] is not None:
-                item["assert_text"] = st["assert_text"]
-            if st["assert_page_contains"] is not None:
-                item["assert_page_contains"] = st["assert_page_contains"]
-            if st["assert_page_not_contains"] is not None:
-                item["assert_page_not_contains"] = st["assert_page_not_contains"]
-            if st["assert_title_contains"] is not None:
-                item["assert_title_contains"] = st["assert_title_contains"]
+            for ak in _BATCH_ASSERT_STR_KEYS:
+                if dry_asserts[ak] is not None:
+                    item[ak] = dry_asserts[ak]
             if st["assert_ok"] is not None:
                 item["assert_ok"] = st["assert_ok"]
             plan.append(item)
@@ -5257,7 +5521,7 @@ def cmd_batch(args):
             "timeout": args.timeout,
             "steps": plan,
         }
-        print(json.dumps(out, ensure_ascii=False))
+        print(json.dumps(_redact_secret_obj(out, secret_values, exact_short=secret_values), ensure_ascii=False))
         return
 
     t_batch_start = time.monotonic()
@@ -5283,21 +5547,30 @@ def cmd_batch(args):
             break
 
         t_step = time.monotonic()
-        effective_args, var_err = _batch_subst_vars(st["args"], results)
+        step_cmd, env_args, env_asserts, step_secrets = _batch_expand_step_env(
+            st["raw"],
+            st["n"],
+            vars_map,
+            redact_secrets=False,
+            secret_values=secret_values,
+        )
+        all_secrets = secret_values | step_secrets
+
+        effective_args, var_err = _batch_subst_vars(env_args, results)
         step_parsed = None
         pre_err = None
         if var_err is not None:
             pre_err = {"error": var_err}
         else:
-            if effective_args != st["args"]:
+            if effective_args != st["args"] or step_cmd != st["cmd"] or step_secrets:
                 err_buf = io.StringIO()
                 out_buf = io.StringIO()
                 try:
                     with contextlib.redirect_stderr(err_buf), contextlib.redirect_stdout(out_buf):
-                        step_parsed = parser.parse_args([st["cmd"], *effective_args])
+                        step_parsed = parser.parse_args([step_cmd, *effective_args])
                 except SystemExit:
                     msg = (err_buf.getvalue() or out_buf.getvalue() or f"argumentos invalidos en paso {st['n']}").strip()
-                    pre_err = {"error": msg}
+                    pre_err = {"error": _redact_secret_text(msg, all_secrets, exact_short=step_secrets)}
             else:
                 step_parsed = argparse.Namespace(**vars(st["parsed"]))
 
@@ -5317,7 +5590,7 @@ def cmd_batch(args):
 
         if pre_err is not None:
             step_ms = int(round((time.monotonic() - t_step) * 1000))
-            summary = _batch_cap_summary({"ok": False, **pre_err})
+            summary = _batch_cap_summary(_redact_secret_obj({"ok": False, **pre_err}, all_secrets, exact_short=step_secrets))
             raw_step_ok = False
         else:
             step_out = io.StringIO()
@@ -5326,7 +5599,7 @@ def cmd_batch(args):
             step_exc = None
             try:
                 with contextlib.redirect_stdout(step_out), contextlib.redirect_stderr(step_err):
-                    dispatch[st["cmd"]](step_parsed)
+                    dispatch[step_cmd](step_parsed)
             except SystemExit as e:
                 if isinstance(e.code, int):
                     step_code = e.code
@@ -5341,7 +5614,7 @@ def cmd_batch(args):
             step_ms = int(round((time.monotonic() - t_step) * 1000))
 
             summary = _batch_extract_summary(
-                st["cmd"],
+                step_cmd,
                 step_out.getvalue(),
                 step_err.getvalue(),
                 step_code,
@@ -5351,8 +5624,8 @@ def cmd_batch(args):
                 summary["resolved"] = resolved_info
             if healed_info is not None:
                 summary["healed"] = healed_info
-            if resolved_info is not None or healed_info is not None:
-                summary = _batch_cap_summary(summary)
+            if resolved_info is not None or healed_info is not None or all_secrets:
+                summary = _batch_cap_summary(_redact_secret_obj(summary, all_secrets, exact_short=step_secrets))
             raw_step_ok = bool(summary.get("ok", False)) and (step_code == 0)
 
         if isinstance(summary.get("title"), str):
@@ -5360,18 +5633,20 @@ def cmd_batch(args):
         if isinstance(summary.get("url"), str):
             last_url = summary["url"]
 
-        step_ok, assert_reason = _batch_eval_asserts(st, summary, raw_step_ok, last_url)
+        eval_st = {**st, **env_asserts}
+        step_ok, assert_reason = _batch_eval_asserts(eval_st, summary, raw_step_ok, last_url)
         if assert_reason is not None:
+            assert_reason = _redact_secret_text(assert_reason, all_secrets, exact_short=step_secrets)
             summary["ok"] = False
             summary["reason"] = assert_reason
             summary["error"] = assert_reason
-            summary = _batch_cap_summary(summary)
+            summary = _batch_cap_summary(_redact_secret_obj(summary, all_secrets, exact_short=step_secrets))
         elif st.get("assert_ok") is False and not raw_step_ok:
             summary["ok"] = True
 
         step_entry = {
             "n": st["n"],
-            "cmd": st["cmd"],
+            "cmd": step_cmd,
             "ok": step_ok,
             "ms": step_ms,
             "summary": summary,
@@ -5402,9 +5677,157 @@ def cmd_batch(args):
         "title": last_title,
         "url": last_url,
     }
-    print(json.dumps(out, ensure_ascii=False))
+    print(json.dumps(_redact_secret_obj(out, secret_values, exact_short=secret_values), ensure_ascii=False))
     if not all_ok:
         sys.exit(1)
+
+
+def cmd_batch(args):
+    sources = sum(1 for x in (args.steps, args.source, args.from_record) if x is not None)
+    if sources > 1:
+        _batch_err("usa solo uno de: <file.json>/'-', --steps, o --from-record")
+    if sources == 0:
+        _batch_err("indica <file.json>, '-' para stdin, --steps '<json>', o --from-record <name>")
+    if args.timeout <= 0:
+        _batch_err("--timeout debe ser mayor que 0")
+
+    from_record_path = None
+    stdin_used = False
+    if args.from_record is not None:
+        raw_steps, rec_file = _batch_steps_from_record(args.from_record)
+        from_record_path = str(rec_file)
+    else:
+        if args.steps is not None:
+            raw_text = args.steps
+        elif args.source == "-":
+            if getattr(args, "vars_file", None) == "-":
+                _batch_err("no se puede usar '-' para el plan y --vars-file a la vez")
+            stdin_used = True
+            raw_text = sys.stdin.read()
+        else:
+            src_path = Path(args.source)
+            if not src_path.is_file():
+                _batch_err(f"archivo no encontrado: {args.source}")
+            raw_text = src_path.read_text(encoding="utf-8")
+
+        try:
+            raw_steps = json.loads(raw_text)
+        except json.JSONDecodeError as e:
+            _batch_err(f"JSON invalido: {e}")
+
+    _execute_batch(args, raw_steps, from_record_path=from_record_path, stdin_used=stdin_used)
+
+
+def _save_validated_plan(name, raw_steps, extra=None):
+    """Validate template syntax + dry step checks and write plan to STATE/plans/<name>.json."""
+    _validate_plan_name(name)
+    _batch_preflight_vars(raw_steps, {}, set(), allow_missing=True)
+    parser, sub, _ = _build_parser()
+    _batch_parse_steps(raw_steps, parser, sub, vars_map={}, placeholder_missing="1")
+
+    pdir = _plans_dir()
+    pdir.mkdir(parents=True, exist_ok=True)
+    dest = pdir / f"{name}.json"
+    dest.write_text(json.dumps(raw_steps, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    out = {
+        "ok": True,
+        "saved": name,
+        "path": str(dest),
+        "steps": len(raw_steps),
+        "bytes": dest.stat().st_size,
+        **(extra or {}),
+    }
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def cmd_plan(args):
+    subcmd = args.plan_cmd
+    pdir = _plans_dir()
+
+    if subcmd == "save":
+        _validate_plan_name(args.name)
+        if args.source == "-":
+            raw_text = sys.stdin.read()
+        else:
+            src_path = Path(args.source)
+            if not src_path.is_file():
+                _batch_err(f"archivo no encontrado: {args.source}")
+            raw_text = src_path.read_text(encoding="utf-8")
+        try:
+            raw_steps = json.loads(raw_text)
+        except json.JSONDecodeError as e:
+            _batch_err(f"JSON invalido: {e}")
+        _save_validated_plan(args.name, raw_steps)
+        return
+
+    if subcmd == "save-record":
+        _validate_plan_name(args.name)
+        raw_steps, rec_file = _batch_steps_from_record(args.record)
+        _save_validated_plan(args.name, raw_steps, extra={"from_record": str(rec_file)})
+        return
+
+    if subcmd == "list":
+        items = []
+        if pdir.is_dir():
+            for p in sorted(pdir.glob("*.json")):
+                try:
+                    st = p.stat()
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    step_count = len(data) if isinstance(data, list) else None
+                except Exception:
+                    st = p.stat()
+                    step_count = None
+                items.append({
+                    "name": p.stem,
+                    "steps": step_count,
+                    "bytes": st.st_size,
+                    "mtime": int(st.st_mtime),
+                })
+        print(json.dumps({"ok": True, "count": len(items), "plans": items}, ensure_ascii=False))
+        return
+
+    if subcmd == "show":
+        name = _validate_plan_name(args.name)
+        plan_file = pdir / f"{name}.json"
+        if not plan_file.is_file():
+            _batch_err(f"plan no encontrado: {name}")
+        try:
+            data = json.loads(plan_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as e:
+            _batch_err(f"plan '{name}' tiene JSON invalido: {e}")
+        steps_count = len(data) if isinstance(data, list) else None
+        print(json.dumps({
+            "ok": True,
+            "name": name,
+            "path": str(plan_file),
+            "steps": steps_count,
+            "bytes": plan_file.stat().st_size,
+            "plan": data,
+        }, ensure_ascii=False))
+        return
+
+    if subcmd == "run":
+        name = _validate_plan_name(args.name)
+        if args.timeout <= 0:
+            _batch_err("--timeout debe ser mayor que 0")
+        plan_file = pdir / f"{name}.json"
+        if not plan_file.is_file():
+            _batch_err(f"plan no encontrado: {name}")
+        try:
+            raw_steps = json.loads(plan_file.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as e:
+            _batch_err(f"plan '{name}' tiene JSON invalido: {e}")
+        _execute_batch(args, raw_steps, from_record_path=None, stdin_used=False)
+        return
+
+    if subcmd == "rm":
+        name = _validate_plan_name(args.name)
+        plan_file = pdir / f"{name}.json"
+        if not plan_file.is_file():
+            _batch_err(f"plan no encontrado: {name}")
+        plan_file.unlink()
+        print(json.dumps({"ok": True, "removed": name, "path": str(plan_file)}, ensure_ascii=False))
+        return
 
 
 _ROUTE_HB_RULES = (
@@ -5642,9 +6065,28 @@ def _build_parser():
     bt_p.add_argument("source", nargs="?", default=None)
     bt_p.add_argument("--steps", default=None)
     bt_p.add_argument("--from-record", dest="from_record", default=None)
+    bt_p.add_argument("--var", action="append", default=[], dest="vars_cli")
+    bt_p.add_argument("--vars-file", default=None, dest="vars_file")
+    bt_p.add_argument("--env", action="store_true", dest="use_env")
     bt_p.add_argument("--dry-run", action="store_true")
     bt_p.add_argument("--heal", action="store_true")
     bt_p.add_argument("--timeout", type=float, default=120.0)
+
+    pl_p = sub.add_parser("plan")
+    pl_sub = pl_p.add_subparsers(dest="plan_cmd", required=True)
+    pl_sv = pl_sub.add_parser("save"); pl_sv.add_argument("name"); pl_sv.add_argument("source")
+    pl_sub.add_parser("list")
+    pl_sh = pl_sub.add_parser("show"); pl_sh.add_argument("name")
+    pl_rn = pl_sub.add_parser("run")
+    pl_rn.add_argument("name")
+    pl_rn.add_argument("--var", action="append", default=[], dest="vars_cli")
+    pl_rn.add_argument("--vars-file", default=None, dest="vars_file")
+    pl_rn.add_argument("--env", action="store_true", dest="use_env")
+    pl_rn.add_argument("--dry-run", action="store_true")
+    pl_rn.add_argument("--heal", action="store_true")
+    pl_rn.add_argument("--timeout", type=float, default=120.0)
+    pl_rm = pl_sub.add_parser("rm"); pl_rm.add_argument("name")
+    pl_sr = pl_sub.add_parser("save-record"); pl_sr.add_argument("name"); pl_sr.add_argument("record")
 
     rt_p = sub.add_parser("route")
     rt_p.add_argument("task", nargs="+")
@@ -5713,6 +6155,7 @@ def _build_parser():
         "permission": cmd_permission,
         "_collector": cmd__collector,
         "batch": cmd_batch,
+        "plan": cmd_plan,
         "route": cmd_route,
     }
     return p, sub, dispatch
@@ -5778,7 +6221,7 @@ def main():
             "summary": rec_summary,
             "ms": ms,
         }
-        if args.cmd == "batch":
+        if args.cmd == "batch" or (args.cmd == "plan" and getattr(args, "plan_cmd", None) == "run"):
             entry["cmd"] = "batch"
             entry["steps"] = rec_summary.get("steps", 0)
         rec_file = _records_dir() / f"{rec_name}.jsonl"

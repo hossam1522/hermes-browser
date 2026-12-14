@@ -111,7 +111,8 @@ Environment: `HB_CDP` (default `http://127.0.0.1:9224`), `HB_STATE`
 | `perf` | `Performance.getMetrics` + `performance.getEntriesByType('navigation')[0]` summary |
 | `sw` | Best-effort `navigator.serviceWorker.getRegistrations()` summary `[{scope, state, ...}]` |
 | `permission <name> <grant\|deny\|prompt\|reset>` | Manage origin permissions (`Browser.setPermission`/`grantPermissions`); validates known names, soft-fails unknown |
-| `batch [<file.json>\|-\|--from-record <name>] [--steps JSON] [--dry-run] [--heal] [--timeout S]` | Execute up to 50 steps in-process in ONE call with fuzzy symbolic `@refs`, `--heal` retry, `$prev` vars, and summary/page asserts; prints `{ok, steps, failed_step, [reason,] title, url}` |
+| `batch [<file.json>\|-\|--from-record <name>] [--steps JSON] [--var K=V]... [--vars-file F] [--env] [--dry-run] [--heal] [--timeout S]` | Execute up to 50 steps in-process in ONE call with `${VAR}` parameterization, fuzzy symbolic `@refs`, `--heal` retry, `$prev` vars, and summary/page asserts; prints `{ok, steps, failed_step, [reason,] title, url}` |
+| `plan <save\|list\|show\|run\|rm\|save-record> ...` | Manage reusable named plans in `STATE/plans/<name>.json` (`save <name> <file\|->`, `list`, `show <name>`, `run <name> [--var K=V] [--vars-file F] [--env] [--dry-run] [--heal]`, `rm <name>`, `save-record <name> <record>`) |
 | `route "<task description>"` | Deterministic classifier recommending `hb`, `harness`, or `either` with scores, reasons, and hint |
 
 Refs are per snapshot generation: after any navigation or frame switch, re-run `snapshot`
@@ -244,6 +245,46 @@ Example 3 — Symbolic login plan with assertions:
 ]
 ```
 
+#### Parameterized plans (`${VAR}`), `--vars-file`, and the plan library (`hb plan`)
+
+- **Variable syntax:** Any string argument in `"args"`, `"assert_*"` fields, or `"run"` strings (substituted **before** `shlex.split`) supports `${NAME}` and `${NAME:-default}` where `NAME` matches `[A-Za-z_][A-Za-z0-9_]*`. Escape with `$${NAME}` for literal `${NAME}`. An unclosed `${` fails immediately before execution.
+- **Variable sources & priority (highest to lowest):**
+  1. `--var NAME=value` (repeatable)
+  2. `--vars-file <json>` (or `--vars-file -` for stdin JSON; flat object `{key: scalar}`, where numbers and booleans are coerced to JSON-ish strings like `"true"`/`"false"`/`"42"`, `null` to `""`; nested objects/arrays or invalid JSON fail before execution)
+  3. Process environment (`os.environ`) **only when `--env` is passed** (off by default so plans remain hermetic)
+  4. Embedded defaults `${NAME:-default}`
+- **Pre-flight & per-step substitution order:** Before step 1 runs, `hb` scans the entire plan for `${...}`; if any required variable has no value and no default, it prints `{"ok": false, "error": "missing vars: [A,B]", "missing": ["A", "B"]}` and exits with code `2` without executing anything. During execution, each step resolves in order: **`${VAR}` first → `$prev.<key>` / `$<n>.<key>` second → symbolic `@refs` third**.
+- **Secret redaction:** Variables whose names match `PASS|SECRET|TOKEN|KEY|AUTH` (case-insensitive) are treated as secrets:
+  - `batch --dry-run` (and `plan run --dry-run`) prints the substituted plan with secret values replaced by `"***"`.
+  - Step summaries (`fill`, `type`, `storage`, `cookies`, `cookie-set`) never echo values, and any error messages or assertion reasons replace secret values with `"***"`.
+- **Plan library (`hb plan`):** Store reusable template plans in `STATE/plans/<name>.json` (names validated against `[a-zA-Z0-9_-]{1,64}`, rejecting `..` and `/`):
+  - `hb plan save <name> <file.json|->` — parses, checks `${...}` syntax and dry step validity, and saves the template to `STATE/plans/<name>.json`.
+  - `hb plan list` — lists saved plans as `[{name, steps, bytes, mtime}]`.
+  - `hb plan show <name>` — prints the stored template plan as-is (**warning:** saved plans are templates, not secret vaults — never store real passwords or tokens inside plan files; pass secrets via `--var` or an external `--vars-file` at runtime).
+  - `hb plan run <name> [--var K=V ...] [--vars-file F] [--env] [--dry-run] [--heal] [--timeout S]` — runs `batch` over the saved plan.
+  - `hb plan rm <name>` — deletes a saved plan.
+  - `hb plan save-record <name> <record>` — converts a stepwise `STATE/records/<name>.jsonl` recording to a reusable plan (using the same `@name#role` rewrite rules as `batch --from-record`, failing loud on `batch` entries) and saves it. (**Note:** recordings capture literal CLI args; treat recordings made with real secrets as sensitive files and parameterize `${VAR}` placeholders instead.)
+
+Example 4 — Parameterized login template (`login-template.json`, using a test site):
+
+```json
+[
+  {"cmd": "navigate", "args": ["${URL:-https://the-internet.herokuapp.com/login}"]},
+  {"cmd": "snapshot"},
+  {"cmd": "fill", "args": ["@Username#input", "${USER:-tomsmith}"]},
+  {"cmd": "fill", "args": ["@Password#input", "${PASS}"]},
+  {"cmd": "click", "args": ["@Login#button"], "assert_url_contains": "${EXPECTED_PATH:-/secure}"},
+  {"cmd": "wait", "args": ["text", "You logged into a secure area!", "--timeout", "10"]},
+  {"cmd": "text", "args": ["--selector", "#flash"], "assert_text": "You logged into a secure area!"}
+]
+```
+
+```bash
+python3 hb.py plan save login-tpl login-template.json
+python3 hb.py plan run login-tpl --var PASS="$TEST_PASS" --dry-run
+python3 hb.py plan run login-tpl --var USER=tomsmith --var PASS="$TEST_PASS"
+```
+
 `hb route "<task>"` gives a deterministic heuristic recommendation (`hb`, `harness`, or `either`):
 
 | Scenario / Model | Recommended | Why |
@@ -341,6 +382,7 @@ work that previously needed a frontier model.
 - `net` never records cookies, auth headers, `postData`, or response bodies automatically;
   `net body <requestId>` is strictly on-demand and gated behind `net bodies on`.
 - `js` / `jsfile` is arbitrary code execution in the page — that's the point, and the risk.
+- Saved plans (`STATE/plans/<name>.json`) and session recordings (`STATE/records/<name>.jsonl`) are plain JSON/JSONL templates — never embed real secrets in saved plans, and treat any recording created with literal secrets as sensitive.
 
 ## License
 

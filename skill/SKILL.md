@@ -82,7 +82,8 @@ docker exec hermes python3 /opt/data/browser/hb.py touchscreen <on|off|status> |
 docker exec hermes python3 /opt/data/browser/hb.py printmedia <screen|print|clear|status> | throttle <none|slow4g|cpu4x|clear|status>
 docker exec hermes python3 /opt/data/browser/hb.py ax [--root <ref>] | axfind <text>
 docker exec hermes python3 /opt/data/browser/hb.py cache clear | perf | sw | permission <name> <grant|deny|prompt|reset>
-docker exec hermes python3 /opt/data/browser/hb.py batch <file.json|-|--from-record <name>> [--steps '<json>'] [--dry-run] [--heal] [--timeout 120]
+docker exec hermes python3 /opt/data/browser/hb.py batch <file.json|-|--from-record <name>> [--steps '<json>'] [--var K=V]... [--vars-file F] [--env] [--dry-run] [--heal] [--timeout 120]
+docker exec hermes python3 /opt/data/browser/hb.py plan <save|list|show|run|rm|save-record> ...
 docker exec hermes python3 /opt/data/browser/hb.py route "<descripcion de tarea>"
 ```
 
@@ -160,6 +161,12 @@ Ejemplo completo de login con `@refs` simbólicas y `assert_*` (`plan.json`):
 16. **Plan roto por un `@ref` (bucle de auto-reparación + trampa de versión desplegada):**
     - Antes de culpar al plan por un error desconocido o falta de `--heal`, **verifica la versión desplegada**: ejecuta `python3 /opt/data/browser/hb.py --help` y comprueba que lista `batch` (y `batch --help` lista `--heal`); si no, estás ejecutando una copia vieja de `hb.py`.
     - Si `batch` falla en un `@ref`: lee `steps[failed_step-1].summary.suggestions` (o ejecuta una vez con `batch --heal` y revisa `summary.healed`), ajusta el `@ref` en el plan con el nombre/rol sugerido y re-ejecuta el `batch` sin tener que volver a hacer `snapshot`.
+17. **Planes parametrizados (`${VAR}`, `--vars-file` y librería `plan`):**
+    - Usa un solo plan plantilla reutilizable entre sitios/usuarios con `${NAME}` y `${NAME:-default}` (escape literal `$${NAME}`; orden por paso: `${VAR}` → `$prev`/`$n` → `@refs`). Nunca escribas passwords reales dentro del JSON del plan (en ejemplos usa solo sitios de prueba como `the-internet.herokuapp.com`).
+    - Prioridad de variables: `--var K=V` > `--vars-file <json|->` (coerciona números/bools a string) > entorno del proceso solo si pasas `--env` (apagado por defecto para que el plan sea hermético) > `${NAME:-default}`. Si falta una variable requerida, falla antes del paso 1 con código `2` (`{"ok":false,"missing":[...]}`).
+    - Secretos (`PASS|SECRET|TOKEN|KEY|AUTH`, insensible a mayúsculas) se redactan como `"***"` en `--dry-run`, resúmenes y errores; pasa los secretos desde el entorno del llamador vía `--var PASS="$MI_PASS"` (o `--vars-file` fuera del plan):
+      `hb plan save login-tpl login.json` → `hb plan run login-tpl --var URL=https://the-internet.herokuapp.com/login --var USER=tomsmith --var PASS="$TEST_PASS"` → `hb plan list` / `show` / `rm`.
+    - Para convertir una grabación paso a paso directamente a plan guardado: `hb plan save-record mi-plan mi-rec` (falla explícitamente si la grabación incluye un `batch`; trata como secreto cualquier grabación hecha con valores literales sensibles).
 
 ## Cuándo NO usarlo
 
