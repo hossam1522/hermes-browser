@@ -8,17 +8,25 @@ description: "Use when driving web pages: hb CLI gives Claude-in-Chrome-style re
 Patrón Claude-in-Chrome sin extensión: **snapshot determinista con refs estables** en vez de
 hacer que el modelo escriba Python/JS por turno. El CLI vive en el contenedor:
 `/opt/data/browser/hb.py` (fuente: este skill). CDP `http://127.0.0.1:9224`, perfil persistente
-`/opt/data/browser-profile`. Estado (snapshot) en `/opt/data/browser-hb/9224/snapshot.json`.
+`/opt/data/browser-profile`. Estado (`snapshot.json` y `active.json`) en `/opt/data/browser-hb/9224/`.
 
 ## Uso (vía terminal, dentro de hermes)
 
 ```bash
-docker exec hermes python3 /opt/data/browser/hb.py navigate <url>     # abre y snapshot
+docker exec hermes python3 /opt/data/browser/hb.py navigate <url>     # abre/navega pestaña activa y snapshot
+docker exec hermes python3 /opt/data/browser/hb.py tabs               # lista pestañas abiertas y marca la activa
+docker exec hermes python3 /opt/data/browser/hb.py tab <idx|id>       # cambia pestaña activa y re-snapshottea
+docker exec hermes python3 /opt/data/browser/hb.py newtab <url>       # abre pestaña nueva, la activa y snapshot
+docker exec hermes python3 /opt/data/browser/hb.py closetab [idx|id]  # cierra pestaña (activa por defecto) y muestra restantes
 docker exec hermes python3 /opt/data/browser/hb.py snapshot           # refs e1..eN + titulo/url/h1
 docker exec hermes python3 /opt/data/browser/hb.py find <texto>       # filtra refs del snapshot
-docker exec hermes python3 /opt/data/browser/hb.py click e12          # clic real (scroll+coords frescas)
-docker exec hermes python3 /opt/data/browser/hb.py type e5 "texto"    # escribe ( --clear para vaciar)
-docker exec hermes python3 /opt/data/browser/hb.py select e5 "opcion" # combobox + Enter
+docker exec hermes python3 /opt/data/browser/hb.py wait selector ".btn" --timeout 15   # espera elemento visible (--any acepta ocultos)
+docker exec hermes python3 /opt/data/browser/hb.py wait text "Listo" --timeout 15     # espera texto en body
+docker exec hermes python3 /opt/data/browser/hb.py wait url "/panel"                  # espera subcadena en URL
+docker exec hermes python3 /opt/data/browser/hb.py wait load                          # espera readyState complete/interactive
+docker exec hermes python3 /opt/data/browser/hb.py click e12 [--wait-text "Listo"] [--wait-selector ".btn"]
+docker exec hermes python3 /opt/data/browser/hb.py type e5 "texto" [--clear] [--wait-text "..."] [--wait-selector "..."]
+docker exec hermes python3 /opt/data/browser/hb.py select e5 "opcion" [--wait-text "..."] [--wait-selector "..."]
 docker exec hermes python3 /opt/data/browser/hb.py text --chars 6000  # texto legible de la página
 docker exec hermes python3 /opt/data/browser/hb.py js "<expr>"        # escape hatch JS (returnByValue)
 docker exec hermes python3 /opt/data/browser/hb.py screenshot --out /opt/data/browser-hb/9224/shot.png
@@ -26,11 +34,13 @@ docker exec hermes python3 /opt/data/browser/hb.py screenshot --out /opt/data/br
 
 ## Flujo recomendado (barato en tokens y rápido)
 
-1. `navigate <url>` o `snapshot` → recibes lista compacta `{ref, role, name, href, x, y}`.
-2. `find <palabra>` para localizar el ref sin leer la lista entera.
-3. `click <ref>` / `type <ref> "…"` → cada acción **re-snapshottea sola** y devuelve
+1. `tabs` / `newtab <url>` / `tab <idx|id>` para gestionar múltiples pestañas (`active.json` recuerda la pestaña activa entre comandos).
+2. `navigate <url>` o `snapshot` → recibes lista compacta `{ref, role, name, href, x, y}`.
+3. `find <palabra>` para localizar el ref sin leer la lista entera.
+4. En SPAs con re-renderizado: usa `wait selector`/`wait text` antes de actuar, o pasa `--wait-text` / `--wait-selector` directamente a `click`/`type`/`select` para esperar antes de disparar la acción (si vence el timeout sale con código 1 sin clicar).
+5. `click <ref>` / `type <ref> "…"` → cada acción **re-snapshottea sola** y devuelve
    título/url nuevos. No encadenes coords de un snapshot viejo tras navegar.
-4. Para leer contenido: `text`. Para datos estructurados que el snapshot no trae: `js()`.
+6. Para leer contenido: `text`. Para datos estructurados que el snapshot no trae: `js()`.
 
 ## Cuándo NO usarlo
 

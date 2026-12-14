@@ -43,24 +43,40 @@ python3 hb.py click e1
 ```
 
 Environment: `HB_CDP` (default `http://127.0.0.1:9224`), `HB_STATE`
-(default `~/.cache/hermes-browser/<port>/`) holds the last snapshot.
+(default `~/.cache/hermes-browser/<port>/`) holds `snapshot.json` and `active.json`.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `navigate <url>` | Navigate first tab (creates one if none), waits, snapshots |
+| `navigate <url>` | Navigate active tab (creates one if none), waits, snapshots |
 | `snapshot` | Dump elements as refs; focused on `main`/`article`/`#content` when present, max 300 |
 | `find <text>` | Filter last snapshot by name/role |
-| `click <ref>` | Trusted-input click (scrolls + re-measures first), re-snapshots |
-| `type <ref> <text> [--clear]` | Click + `Input.insertText` |
-| `select <ref> <text>` | Combobox: click, type, Enter |
+| `click <ref> [--wait-text S] [--wait-selector CSS] [--timeout N]` | Optional pre-wait, then trusted-input click (scrolls + re-measures), re-snapshots |
+| `type <ref> <text> [--clear] [--wait-text S] [--wait-selector CSS]` | Optional pre-wait, then click + `Input.insertText`, re-snapshots |
+| `select <ref> <text> [--wait-text S] [--wait-selector CSS]` | Optional pre-wait, then combobox click, type, Enter, re-snapshots |
+| `wait <selector\|text\|load\|url> [value] [--timeout N] [--any]` | Poll every 0.25s until condition holds (exits 1 on timeout), auto-snapshots |
+| `tabs` | List open tabs (`index`, `id`, `title`, `url`, `active`) |
+| `tab <index\|targetId>` | Switch active tab, persist in `active.json`, re-snapshot |
+| `newtab [url]` | Open a new tab (`PUT` with `GET` fallback), switch to it, snapshot |
+| `closetab [index\|id]` | Close target (or active) tab, fall back cleanly, print remaining tabs |
 | `text [--chars N]` | Readable page text (default 6000 chars) |
 | `js <expr>` | Escape hatch: `Runtime.evaluate`, returnByValue |
 | `screenshot [--out PATH]` | PNG of the viewport |
 
 Refs are per snapshot generation: after any navigation, re-run `snapshot` (actions
 auto-snapshot and report the new title/URL).
+
+## Tabs & waiting
+
+- **Active tab state:** `active.json` in `HB_STATE` stores `{targetId, index}` for the
+  last driven tab. Subsequent commands (`snapshot`, `navigate`, `click`, `wait`, etc.)
+  target that tab by `targetId` first, then `index`, falling back to the first open
+  page if it closed externally.
+- **Waiting on SPAs:** Use `wait selector <css>` (visible by default; `--any` accepts
+  hidden elements), `wait text <substr>`, `wait url <substr>`, or `wait load` to block
+  until dynamic UI updates settle. Pass `--wait-text` or `--wait-selector` directly to
+  `click`/`type`/`select` to poll before acting and avoid clicking stale rerenders.
 
 ## Hermes Agent skill
 

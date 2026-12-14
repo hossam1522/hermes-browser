@@ -13,16 +13,91 @@ PORT = urllib.parse.urlparse(CDP).port or 9224
 STATE = Path(os.environ.get("HB_STATE", Path.home() / ".cache" / "hermes-browser" / str(PORT)))
 STATE.mkdir(parents=True, exist_ok=True)
 SNAP = STATE / "snapshot.json"
+ACTIVE = STATE / "active.json"
+_INIT_STATE = STATE
+_INIT_ACTIVE = ACTIVE
 
-def http_json(path, data=None, timeout=10):
+def _active_path():
+    if STATE != _INIT_STATE and ACTIVE == _INIT_ACTIVE:
+        return STATE / "active.json"
+    return ACTIVE
+
+def load_active():
+    p = _active_path()
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text())
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def save_active(target_id, index):
+    p = _active_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"targetId": target_id, "index": index}, ensure_ascii=False))
+
+def clear_active():
+    p = _active_path()
+    if p.exists():
+        p.unlink()
+
+def http_json(path, data=None, timeout=10, method=None):
     url = CDP + path
+    m = method or ("POST" if data is not None else "GET")
     req = urllib.request.Request(url, data=json.dumps(data).encode() if data is not None else None,
-                                 headers={"Content-Type": "application/json"}, method="POST" if data is not None else "GET")
+                                 headers={"Content-Type": "application/json"}, method=m)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)
 
 def pages():
     return [t for t in http_json("/json/list") if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+
+def page_id(p):
+    return p.get("id") or p.get("targetId") or ""
+
+def resolve_active(ps, persist=True):
+    """Resolve active page: targetId first, then index, then first page."""
+    if not ps:
+        raise SystemExit("no hay paginas abiertas en " + CDP)
+    st = load_active()
+    saved_id = st.get("targetId")
+    saved_idx = st.get("index")
+    chosen_idx, chosen = None, None
+    if saved_id:
+        for i, p in enumerate(ps):
+            if page_id(p) == saved_id:
+                chosen_idx, chosen = i, p
+                break
+    if chosen is None and isinstance(saved_idx, int) and not isinstance(saved_idx, bool) and 0 <= saved_idx < len(ps):
+        chosen_idx, chosen = saved_idx, ps[saved_idx]
+    if chosen is None:
+        chosen_idx, chosen = 0, ps[0]
+    cid = page_id(chosen)
+    if persist and (st.get("targetId") != cid or st.get("index") != chosen_idx):
+        save_active(cid, chosen_idx)
+    return chosen_idx, chosen
+
+def find_tab(ps, target):
+    """Find a tab by exact targetId first, then by integer index."""
+    for i, p in enumerate(ps):
+        if page_id(p) == target:
+            return i, p
+    try:
+        idx = int(target)
+    except (TypeError, ValueError):
+        idx = -1
+    if 0 <= idx < len(ps):
+        return idx, ps[idx]
+    raise SystemExit(f"tab no encontrado: {target}")
+
+def create_tab(url):
+    """Create a new Chromium tab via PUT /json/new?url with GET fallback."""
+    path = "/json/new?" + urllib.parse.quote(url, safe="")
+    try:
+        return http_json(path, method="PUT")
+    except Exception:
+        return http_json(path, method="GET")
 
 def ws_connect(target):
     from websockets.sync.client import connect
@@ -111,17 +186,44 @@ SNAP_JS = r"""
 })()
 """
 
-def wait_ready(c, timeout=15):
-    end = time.time() + timeout
-    while time.time() < end:
+def _check_wait(c, kind, value, visible=True):
+    if kind == "load":
+        return c.ev("document.readyState") in ("complete", "interactive")
+    if kind == "text":
+        return bool(c.ev(f"!!(document.body && (document.body.innerText || '').includes({json.dumps(value)}))"))
+    if kind == "url":
+        return bool(c.ev(f"location.href.includes({json.dumps(value)})"))
+    if kind == "selector":
+        sel = json.dumps(value)
+        if not visible:
+            return bool(c.ev(f"!!document.querySelector({sel})"))
+        return bool(c.ev(
+            f"(() => {{ const e = document.querySelector({sel}); if (!e) return false; "
+            f"const s = getComputedStyle(e); if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false; "
+            f"const b = e.getBoundingClientRect(); return b.width > 0 && b.height > 0; }})()"
+        ))
+    raise ValueError(f"tipo de espera no soportado: {kind}")
+
+def wait_for(c, kind, value=None, timeout=15, visible=True, step=0.25):
+    """Poll CDP until condition holds or timeout expires; returns (ok, elapsed_seconds)."""
+    if kind not in ("load", "text", "url", "selector"):
+        raise ValueError(f"tipo de espera no soportado: {kind}")
+    start = time.time()
+    deadline = start + max(0.0, float(timeout))
+    while True:
         try:
-            v = c.ev("document.readyState")
-            if v in ("complete", "interactive"):
-                return True
+            if _check_wait(c, kind, value, visible=visible):
+                return True, time.time() - start
         except Exception:
             pass
-        time.sleep(0.2)
-    return False
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return False, time.time() - start
+        time.sleep(min(step, remaining))
+
+def wait_ready(c, timeout=15):
+    ok, _ = wait_for(c, "load", None, timeout, step=0.2)
+    return ok
 
 def do_snapshot(c):
     raw = c.ev(SNAP_JS)
@@ -176,13 +278,27 @@ def press_key(c, key):
 
 def with_page(fn):
     ps = pages()
-    if not ps:
-        raise SystemExit("no hay paginas abiertas en " + CDP)
-    target = ps[0]
+    _, target = resolve_active(ps)
     with ws_connect(target) as ws:
         c = CDPClient(ws)
         c.send("Runtime.enable"); c.send("Page.enable")
         return fn(c)
+
+def _fail_wait(kind, value, elapsed):
+    msg = f"timeout waiting for {kind}" + (f": {value}" if value is not None else "")
+    print(json.dumps({"ok": False, "kind": kind, "value": value, "waited_ms": int(round(elapsed * 1000)), "error": msg}, ensure_ascii=False))
+    sys.exit(1)
+
+def _run_action_waits(c, args):
+    timeout = getattr(args, "timeout", 15.0)
+    if getattr(args, "wait_selector", None):
+        ok, elapsed = wait_for(c, "selector", args.wait_selector, timeout)
+        if not ok:
+            _fail_wait("selector", args.wait_selector, elapsed)
+    if getattr(args, "wait_text", None):
+        ok, elapsed = wait_for(c, "text", args.wait_text, timeout)
+        if not ok:
+            _fail_wait("text", args.wait_text, elapsed)
 
 def cmd_snapshot(args):
     def f(c):
@@ -201,6 +317,7 @@ def cmd_text(args):
 def cmd_click(args):
     snap = load_snap(); el = find_el(snap, args.ref)
     def f(c):
+        _run_action_waits(c, args)
         before_url = c.ev("location.href")
         click_xy(c, el["x"], el["y"], el)
         # clicar cambia URL en la mayoria de enlaces; esperar a que termine la navegacion
@@ -220,6 +337,7 @@ def cmd_click(args):
 def cmd_type(args):
     snap = load_snap(); el = find_el(snap, args.ref)
     def f(c):
+        _run_action_waits(c, args)
         click_xy(c, el["x"], el["y"], el); time.sleep(0.25)
         if args.clear:
             press_key(c, "Control"); 
@@ -235,6 +353,7 @@ def cmd_type(args):
 def cmd_select(args):
     snap = load_snap(); el = find_el(snap, args.ref)
     def f(c):
+        _run_action_waits(c, args)
         click_xy(c, el["x"], el["y"], el); time.sleep(0.5)
         c.send("Input.insertText", {"text": args.text}); time.sleep(0.3)
         press_key(c, "Enter"); time.sleep(0.5); wait_ready(c, 10)
@@ -246,13 +365,9 @@ def cmd_navigate(args):
     if not pages():
         # No page yet: create one via the HTTP endpoint (PUT fallback for newer Chromium).
         try:
-            req = urllib.request.Request(CDP + "/json/new?" + urllib.parse.quote(args.url, safe=""), method="PUT")
-            urllib.request.urlopen(req, timeout=10).read()
-        except Exception:
-            try:
-                http_json("/json/new?" + urllib.parse.quote(args.url, safe=""))
-            except Exception as e:
-                raise SystemExit(f"sin paginas y no se pudo crear una: {e}")
+            create_tab(args.url)
+        except Exception as e:
+            raise SystemExit(f"sin paginas y no se pudo crear una: {e}")
     def f(c):
         c.send("Page.navigate", {"url": args.url})
         wait_ready(c, 20)
@@ -281,6 +396,97 @@ def cmd_screenshot(args):
         print(out)
     with_page(f)
 
+def format_tabs(ps, active_idx):
+    return [
+        {"index": i, "id": page_id(p), "title": p.get("title", ""), "url": p.get("url", ""), "active": i == active_idx}
+        for i, p in enumerate(ps)
+    ]
+
+def cmd_tabs(args):
+    ps = pages()
+    if not ps:
+        print(json.dumps({"active": None, "tabs": []}, ensure_ascii=False))
+        return
+    active_idx, active_target = resolve_active(ps, persist=bool(load_active()))
+    print(json.dumps({"active": page_id(active_target), "tabs": format_tabs(ps, active_idx)}, ensure_ascii=False))
+
+def cmd_tab(args):
+    ps = pages()
+    if not ps:
+        raise SystemExit("no hay paginas abiertas en " + CDP)
+    idx, target = find_tab(ps, args.target)
+    tid = page_id(target)
+    save_active(tid, idx)
+    def f(c):
+        wait_ready(c, 10)
+        s = do_snapshot(c)
+        print(json.dumps({"tab": idx, "id": tid, "title": s["title"], "url": s["url"], "count": s["count"]}, ensure_ascii=False))
+    with_page(f)
+
+def cmd_newtab(args):
+    created = create_tab(args.url)
+    new_id = page_id(created) if isinstance(created, dict) else ""
+    ps = pages()
+    if not ps:
+        raise SystemExit("no se pudo abrir la nueva pestana en " + CDP)
+    idx, target = None, None
+    if new_id:
+        for i, p in enumerate(ps):
+            if page_id(p) == new_id:
+                idx, target = i, p
+                break
+    if target is None:
+        idx, target = len(ps) - 1, ps[-1]
+    tid = page_id(target)
+    save_active(tid, idx)
+    def f(c):
+        wait_ready(c, 20)
+        s = do_snapshot(c)
+        print(json.dumps({"id": tid, "index": idx, "title": s["title"], "url": s["url"], "h1": s["h1"], "count": s["count"]}, ensure_ascii=False))
+    with_page(f)
+
+def cmd_closetab(args):
+    ps = pages()
+    if not ps:
+        raise SystemExit("no hay paginas abiertas en " + CDP)
+    active_idx, active_target = resolve_active(ps, persist=bool(load_active()))
+    if args.target is None:
+        close_idx, target_to_close = active_idx, active_target
+    else:
+        close_idx, target_to_close = find_tab(ps, args.target)
+    tid = page_id(target_to_close)
+    try:
+        http_json(f"/json/close/{urllib.parse.quote(tid, safe='')}")
+    except json.JSONDecodeError:
+        pass
+    rem = [p for p in pages() if page_id(p) != tid]
+    if not rem:
+        clear_active()
+        print(json.dumps({"closed": tid, "active": None, "tabs": []}, ensure_ascii=False))
+        return
+    if tid == page_id(active_target):
+        save_active(tid, close_idx)
+        new_idx, new_target = resolve_active(rem, persist=True)
+    else:
+        save_active(page_id(active_target), active_idx)
+        new_idx, new_target = resolve_active(rem, persist=True)
+    print(json.dumps({"closed": tid, "active": page_id(new_target), "tabs": format_tabs(rem, new_idx)}, ensure_ascii=False))
+
+def cmd_wait(args):
+    if args.kind != "load" and args.value is None:
+        raise SystemExit(f"wait {args.kind} requiere un valor")
+    def f(c):
+        ok, elapsed = wait_for(c, args.kind, args.value, args.timeout, visible=not args.any)
+        if not ok:
+            _fail_wait(args.kind, args.value, elapsed)
+        s = do_snapshot(c)
+        print(json.dumps({
+            "ok": True, "kind": args.kind, "value": args.value,
+            "waited_ms": int(round(elapsed * 1000)),
+            "title": s["title"], "url": s["url"], "count": s["count"],
+        }, ensure_ascii=False))
+    with_page(f)
+
 def main():
     p = argparse.ArgumentParser(prog="hb", description="Hermes browser CLI (CDP, refs estables)")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -289,13 +495,27 @@ def main():
     ck = sub.add_parser("click"); ck.add_argument("ref")
     ty = sub.add_parser("type"); ty.add_argument("ref"); ty.add_argument("text"); ty.add_argument("--clear", action="store_true")
     se = sub.add_parser("select"); se.add_argument("ref"); se.add_argument("text")
+    for act in (ck, ty, se):
+        act.add_argument("--wait-text", default=None)
+        act.add_argument("--wait-selector", default=None)
+        act.add_argument("--timeout", type=float, default=15.0)
     nv = sub.add_parser("navigate"); nv.add_argument("url")
     fd = sub.add_parser("find"); fd.add_argument("query")
     js = sub.add_parser("js"); js.add_argument("expr")
     sc = sub.add_parser("screenshot"); sc.add_argument("--out", default="")
+    sub.add_parser("tabs")
+    tb = sub.add_parser("tab"); tb.add_argument("target")
+    nt = sub.add_parser("newtab"); nt.add_argument("url", nargs="?", default="about:blank")
+    ct = sub.add_parser("closetab"); ct.add_argument("target", nargs="?", default=None)
+    wt = sub.add_parser("wait")
+    wt.add_argument("kind", choices=["selector", "text", "load", "url"])
+    wt.add_argument("value", nargs="?", default=None)
+    wt.add_argument("--timeout", type=float, default=15.0)
+    wt.add_argument("--any", action="store_true")
     args = p.parse_args()
     dispatch = {"snapshot": cmd_snapshot, "text": cmd_text, "click": cmd_click, "type": cmd_type,
-                "select": cmd_select, "navigate": cmd_navigate, "find": cmd_find, "js": cmd_js, "screenshot": cmd_screenshot}
+                "select": cmd_select, "navigate": cmd_navigate, "find": cmd_find, "js": cmd_js, "screenshot": cmd_screenshot,
+                "tabs": cmd_tabs, "tab": cmd_tab, "newtab": cmd_newtab, "closetab": cmd_closetab, "wait": cmd_wait}
     dispatch[args.cmd](args)
 
 if __name__ == "__main__":
