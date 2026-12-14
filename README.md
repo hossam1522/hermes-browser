@@ -94,6 +94,23 @@ Environment: `HB_CDP` (default `http://127.0.0.1:9224`), `HB_STATE`
 | `images` | `[{alt, src, w, h}]` from last snapshot DOM |
 | `meta` | Page metadata (`title`, `description`, `canonical`, `lang`, `og`) from last snapshot |
 | `attr <ref> <attr>` | Live DOM `getAttribute` lookup for a snapshot ref |
+| `download dir <path\|clear\|status>` | Configure/clear/inspect download directory (`Browser.setDownloadBehavior` on browser WS, persisted in `config.json`) |
+| `download <ref> [--timeout N]` | Click `<ref>` and wait up to `N`s (default `10`) for a new completed file in download dir (`{file, bytes}`) |
+| `downloads [--dir P] [--limit N]` | List files (`name`, `size`, `mtime`) in download dir (1 level only, default `STATE/downloads`) |
+| `storage` | Current origin summary: `{local:{keys,count}, session:{keys,count}, cookies}` (keys + lengths only) |
+| `storage get <local\|session> <key> [--show]` | Inspect key length (redacted by default; `--show` prints full value) |
+| `storage set/del/clear` | Mutate `localStorage` / `sessionStorage` (`set <area> <k> <v>`, `del <area> <k>`, `clear <local\|session\|all>`) |
+| `storage export [--out PATH] [--show-values]` / `import <path> [--show]` | Export/import origin `local`+`session` JSON (redacted by default on export; `--show-values` includes values) |
+| `storage idb list` / `storage idb <db>` | Best-effort IndexedDB enumeration & object-store counts (`indexedDB.databases()`) |
+| `tap <ref>` / `touchmove <refA> <refB>` / `swipe <ref> <dir> [px]` | Trusted touch events (`Input.dispatchTouchEvent`) with scroll+remeasure |
+| `touchscreen <on\|off\|status>` | Toggle `Emulation.setTouchEmulationEnabled` (held via collector) |
+| `printmedia <screen\|print\|clear\|status>` | Emulate CSS media (`Emulation.setEmulatedMedia`), reflected in `emulate status` and `pdf`/`screenshot` |
+| `throttle <none\|slow4g\|cpu4x\|clear\|status>` | CPU/network throttling presets (`Emulation.setCPUThrottlingRate`, `Network.emulateNetworkConditions`); off by default, cleared on `closetab` |
+| `ax [--root <ref>]` / `axfind <text>` | Compact flattened Accessibility tree (`Accessibility.getFullAXTree`, cap 400, skips empty `generic`/`InlineTextBox`) and substring search |
+| `cache clear` | `Network.clearBrowserCache` + best-effort `caches.keys()` delete for current origin |
+| `perf` | `Performance.getMetrics` + `performance.getEntriesByType('navigation')[0]` summary |
+| `sw` | Best-effort `navigator.serviceWorker.getRegistrations()` summary `[{scope, state, ...}]` |
+| `permission <name> <grant\|deny\|prompt\|reset>` | Manage origin permissions (`Browser.setPermission`/`grantPermissions`); validates known names, soft-fails unknown |
 
 Refs are per snapshot generation: after any navigation or frame switch, re-run `snapshot`
 (actions auto-snapshot and report the new title/URL).
@@ -166,6 +183,30 @@ Refs are per snapshot generation: after any navigation or frame switch, re-run `
 - **Traces & `attr` locators:** `trace` JSON files can be large depending on page
   activity and `--categories`. `attr <ref> <attr>` re-resolves the element via `id`,
   `href`, `name`, `label`, or `(x, y)` coordinates, so it is best-effort on mutated DOMs.
+- **Downloads in headless:** Chromium resets `Browser.setDownloadBehavior` when the
+  browser-level WebSocket disconnects, so `download dir <path>` keeps the browser WS
+  alive via `_collector` (and `download <ref>` also holds a browser WS open across the
+  click+poll). Default `STATE/downloads` is created on first use.
+- **Web storage & IndexedDB:** `storage`, `storage get`, and `storage export` redact values
+  by default (only keys and lengths are shown unless `--show` or `--show-values` is
+  explicitly passed). `storage idb` relies on `indexedDB.databases()` and readonly
+  transactions; it fails soft if unavailable or blocked.
+- **Touch & print/throttle:** `tap`, `touchmove`, and `swipe` work in `--headless=new`
+  directly via `Input.dispatchTouchEvent`; `touchscreen on|off` toggles
+  `Emulation.setTouchEmulationEnabled` (`ontouchstart in window` is evaluated at document
+  load). `throttle` presets default to off and are cleared automatically on `throttle clear`
+  or `closetab` of the throttled tab.
+- **Accessibility tree (`ax` vs `snapshot`):** Prefer `ax` when you want hierarchical
+  semantic structure (headings, landmarks, text, roles, `children_refs` up to 400 nodes)
+  with lower noise than raw DOM; prefer `snapshot` when you need actionable `e1..eN` refs
+  and coordinates for `click`, `fill`, `type`, or `tap`. `ax` falls back with a note
+  suggesting `snapshot` if `Accessibility.getFullAXTree` fails.
+- **Service workers & permissions:** `sw` uses `navigator.serviceWorker.getRegistrations()`
+  best-effort (empty list on origins without SW). `permission` validates against known
+  names (`geolocation`, `notifications`, `camera`, `microphone`, `clipboard-read`,
+  `clipboard-write`, `midi`, etc.), soft-fails unknown names, and keeps `grant`/`deny`
+  overrides alive via `_collector` until `reset`/`prompt` (since Chromium resets
+  `Browser.setPermission` when the WebSocket closes).
 
 ## Hermes Agent skill
 
@@ -183,6 +224,9 @@ work that previously needed a frontier model.
   Hermes) so secrets never enter the conversation. Sessions persist in the Chromium profile.
 - `cookies` redacts values by default (only showing `value_length`); pass `--show-values`
   only when explicitly needed.
+- `storage` redacts all values by default (`storage`, `storage get`, `storage export`);
+  pass `--show` / `--show-values` only when explicitly needed. `downloads` lists file
+  names, sizes, and mtimes only (non-recursive, 1 level).
 - `net` never records cookies, auth headers, `postData`, or response bodies automatically;
   `net body <requestId>` is strictly on-demand and gated behind `net bodies on`.
 - `js` / `jsfile` is arbitrary code execution in the page — that's the point, and the risk.

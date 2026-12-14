@@ -71,6 +71,17 @@ docker exec hermes python3 /opt/data/browser/hb.py console [start|stop|list|clea
 docker exec hermes python3 /opt/data/browser/hb.py record start [name] | stop [name] | list | replay <name|json> [--dry-run]
 docker exec hermes python3 /opt/data/browser/hb.py trace start [--categories devtools.timeline] | stop [--out PATH]
 docker exec hermes python3 /opt/data/browser/hb.py links [--same-host] | images | meta | attr <ref> <attr>
+
+# Descargas, storage, táctil, print/throttle, accesibilidad, caché/perf y permisos
+docker exec hermes python3 /opt/data/browser/hb.py download dir <path|clear|status> | download <ref> [--timeout 10]
+docker exec hermes python3 /opt/data/browser/hb.py downloads [--dir P] [--limit 50]
+docker exec hermes python3 /opt/data/browser/hb.py storage | storage get <local|session> <key> [--show] | storage set/del/clear ...
+docker exec hermes python3 /opt/data/browser/hb.py storage export [--out PATH] [--show-values] | storage import <path> [--show]
+docker exec hermes python3 /opt/data/browser/hb.py storage idb list | storage idb <db>
+docker exec hermes python3 /opt/data/browser/hb.py touchscreen <on|off|status> | tap <ref> | touchmove <refA> <refB> | swipe <ref> <left|right|up|down> [px]
+docker exec hermes python3 /opt/data/browser/hb.py printmedia <screen|print|clear|status> | throttle <none|slow4g|cpu4x|clear|status>
+docker exec hermes python3 /opt/data/browser/hb.py ax [--root <ref>] | axfind <text>
+docker exec hermes python3 /opt/data/browser/hb.py cache clear | perf | sw | permission <name> <grant|deny|prompt|reset>
 ```
 
 ## Cookbook de bucles (barato en tokens y determinista)
@@ -103,6 +114,16 @@ docker exec hermes python3 /opt/data/browser/hb.py links [--same-host] | images 
 10. **Grabar flujo y extraer estructura:**
     - `record start flujo` → pasos (`navigate`, `click`, `fill`...) → `record stop flujo` → `record replay flujo --dry-run` (o sin `--dry-run` para re-ejecutar).
     - `meta`, `links --same-host`, `images`, `attr e1 href` leen del último snapshot/DOM sin escribir JS.
+11. **Descargas en headless:**
+    - `download dir /tmp/dl` (mantiene `Browser.setDownloadBehavior` vía collector y persiste en `config.json`) → `snapshot` → `download e2` (espera hasta 10s a que aparezca el fichero) → `downloads` → `download dir clear` al terminar.
+12. **Web Storage sin fugas:**
+    - `storage` muestra claves y longitudes (sin valores). `storage get local k` redacta por defecto; usa `--show` solo si hace falta el valor. `storage export --out /tmp/st.json` (añade `--show-values` si quieres exportar valores para `storage import`). `storage idb list` / `storage idb <db>` inspeccionan IndexedDB best-effort.
+13. **Táctil, Print Media, Throttle y Accesibilidad:**
+    - `touchscreen on` → `tap e16` (o `swipe e1 down 120` / `touchmove e1 e2`) → `touchscreen off`.
+    - `printmedia print` → `screenshot` / `pdf` → `printmedia clear`. `throttle cpu4x` (o `slow4g`) → probar → `throttle clear` (también se limpia al hacer `closetab`).
+    - Prefiere `ax` / `axfind "Texto"` para leer jerarquía semántica (roles, nombres, `children_refs`, tope 400); prefiere `snapshot` para obtener refs `e1..eN` clicables.
+14. **Rendimiento, caché, SW y permisos:**
+    - `perf` devuelve métricas CDP + tiempos de navegación (`domContentLoaded`, `loadEvent`); `cache clear` limpia caché de navegador + CacheStorage; `sw` lista service workers; `permission geolocation deny` → `permission geolocation reset` al acabar.
 
 ## Cuándo NO usarlo
 
@@ -115,6 +136,9 @@ docker exec hermes python3 /opt/data/browser/hb.py links [--same-host] | images 
 - `snapshot` se centra en `main/article/#content` (tope 300, `truncated:true` si se corta); usa `snapshot --full` si un modal/footer/header quedó fuera.
 - `click`, `hover` y `drag` hacen `scrollIntoView` + re-medición (sumando el offset del iframe activo si aplica) antes de disparar eventos de ratón.
 - `cookies` nunca imprime el valor completo salvo `--show-values`.
+- `storage` y `storage export` también redactan valores por defecto (solo longitudes); usa `--show` / `--show-values` solo cuando sea imprescindible.
+- `ax` (árbol AX, tope 400) es ideal para estructura semántica y texto; `snapshot` sigue siendo necesario para actuar con `click`/`fill`/`tap` por `ref`.
+- `throttle` y `permission` mantienen estado activo en la sesión vía `_collector`; `throttle` se limpia al hacer `throttle clear` o `closetab`.
 - `disabled`/`checked`/`selected`/`readonly`/`label`/`id`/`name_attr` vienen en el snapshot: úsalos antes de actuar.
 - Coste: cada comando es 1 llamada a terminal (~0,2–1,5 s). El modelo solo elige refs, no programa contra la página.
 

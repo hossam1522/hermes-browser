@@ -76,6 +76,29 @@ def _trace_active_path():
     return _state_dir() / "trace_active.json"
 
 
+def _ax_path():
+    return _state_dir() / "ax.json"
+
+
+def _default_downloads_dir():
+    return _state_dir() / "downloads"
+
+
+def _downloads_dir(cfg=None, create=False):
+    cfg = cfg if cfg is not None else load_config()
+    d = (cfg.get("downloads") or {}).get("dir")
+    p = Path(d) if d else _default_downloads_dir()
+    if create:
+        p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def clear_ax():
+    p = _ax_path()
+    if p.exists():
+        p.unlink()
+
+
 def _read_json(path, default):
     if not path.exists():
         return default
@@ -199,7 +222,35 @@ def create_tab(url):
 
 def ws_connect(target):
     from websockets.sync.client import connect
-    return connect(target["webSocketDebuggerUrl"], open_timeout=12)
+    return connect(target["webSocketDebuggerUrl"], open_timeout=12, max_size=64 * 1024 * 1024)
+
+
+def _browser_ws_url():
+    ver = http_json("/json/version")
+    url = (ver or {}).get("webSocketDebuggerUrl")
+    if not url:
+        raise RuntimeError("webSocketDebuggerUrl no disponible en /json/version")
+    return url
+
+
+def with_browser(fn):
+    url = _browser_ws_url()
+    with ws_connect({"webSocketDebuggerUrl": url}) as ws:
+        c = CDPClient(ws)
+        return fn(c)
+
+
+def _apply_download_behavior(dl_dir, allow=True):
+    def f(bc):
+        if allow:
+            bc.send("Browser.setDownloadBehavior", {
+                "behavior": "allow",
+                "downloadPath": str(dl_dir),
+                "eventsEnabled": True,
+            })
+        else:
+            bc.send("Browser.setDownloadBehavior", {"behavior": "default"})
+    return with_browser(f)
 
 
 _REAL_PAGES = pages
@@ -925,29 +976,46 @@ def cmd_text(args):
     with_page(f)
 
 
+def _wait_after_pointer(c):
+    """Wait briefly for navigation/readiness after click or tap, then snapshot."""
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        time.sleep(0.3)
+        c.drain_events(timeout=0.02)
+        if c.pending_dialog is not None:
+            raise DialogPendingError(c.pending_dialog)
+        try:
+            if c.ev("document.readyState") in ("complete", "interactive"):
+                break
+        except DialogPendingError:
+            raise
+        except Exception:
+            continue
+    time.sleep(0.5)
+    wait_ready(c, 10)
+    return do_snapshot(c)
+
+
+def _touch_drag(c, ax, ay, bx, by, steps=8):
+    """Dispatch touchStart -> stepped touchMove -> touchEnd."""
+    c.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": round(ax, 2), "y": round(ay, 2), "id": 0}]})
+    time.sleep(0.05)
+    for i in range(1, steps + 1):
+        ix = ax + (bx - ax) * (i / steps)
+        iy = ay + (by - ay) * (i / steps)
+        c.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": round(ix, 2), "y": round(iy, 2), "id": 0}]})
+        time.sleep(0.02)
+    c.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+
+
 def cmd_click(args):
     snap = load_snap()
     el = find_el(snap, args.ref)
+    clear_ax()
     def f(c):
         _run_action_waits(c, args)
         cov = click_xy(c, el["x"], el["y"], el)
-        # clicar cambia URL en la mayoria de enlaces; esperar a que termine la navegacion
-        deadline = time.time() + 10
-        while time.time() < deadline:
-            time.sleep(0.3)
-            c.drain_events(timeout=0.02)
-            if c.pending_dialog is not None:
-                raise DialogPendingError(c.pending_dialog)
-            try:
-                if c.ev("document.readyState") in ("complete", "interactive"):
-                    break
-            except DialogPendingError:
-                raise
-            except Exception:
-                continue
-        time.sleep(0.5)
-        wait_ready(c, 10)
-        s = do_snapshot(c)
+        s = _wait_after_pointer(c)
         out = {"clicked": args.ref, "name": el["name"], "title": s["title"], "url": s["url"], "count": s["count"]}
         if cov:
             out["covered_by"] = cov["tag"]
@@ -1519,6 +1587,7 @@ def cmd_cookie_set(args):
 
 def cmd_reload(args):
     clear_frame()
+    clear_ax()
     def f(c):
         c.send("Page.reload", {"ignoreCache": bool(args.hard)})
         time.sleep(0.3)
@@ -1531,6 +1600,7 @@ def cmd_reload(args):
 
 def _history_move(delta, label):
     clear_frame()
+    clear_ax()
     def f(c):
         moved = False
         try:
@@ -1594,6 +1664,7 @@ def cmd_viewport(args):
 
 def cmd_navigate(args):
     clear_frame()
+    clear_ax()
     if not pages():
         # No page yet: create one via the HTTP endpoint (PUT fallback for newer Chromium).
         try:
@@ -1631,6 +1702,13 @@ def cmd_js(args):
 def cmd_screenshot(args):
     out = args.out or str(_state_dir() / "shot.png")
     def f(c):
+        st = _read_json(_emulate_path(), {})
+        pm = st.get("printmedia")
+        if pm in ("print", "screen"):
+            try:
+                c.send("Emulation.setEmulatedMedia", {"media": pm})
+            except Exception:
+                pass
         params = {"format": "png"}
         if getattr(args, "full", False):
             params["captureBeyondViewport"] = True
@@ -1660,6 +1738,7 @@ def cmd_tabs(args):
 
 def cmd_tab(args):
     clear_frame()
+    clear_ax()
     ps = pages()
     if not ps:
         raise SystemExit("no hay paginas abiertas en " + CDP)
@@ -1675,6 +1754,14 @@ def cmd_tab(args):
 
 def cmd_newtab(args):
     clear_frame()
+    clear_ax()
+    cfg = load_config()
+    dl_conf = (cfg.get("downloads") or {}).get("dir")
+    if dl_conf:
+        try:
+            _apply_download_behavior(dl_conf, allow=True)
+        except Exception:
+            pass
     created = create_tab(args.url)
     new_id = page_id(created) if isinstance(created, dict) else ""
     ps = pages()
@@ -1707,6 +1794,11 @@ def cmd_closetab(args):
     else:
         close_idx, target_to_close = find_tab(ps, args.target)
     tid = page_id(target_to_close)
+    st = _read_json(_emulate_path(), {})
+    thr = st.get("throttle")
+    if isinstance(thr, dict) and (thr.get("targetId") == tid or not thr.get("targetId")):
+        st.pop("throttle", None)
+        _write_json(_emulate_path(), st)
     if _is_real_runtime():
         _collector_stop_if_target(tid)
     try:
@@ -1784,6 +1876,13 @@ def cmd_pdf(args):
             params[cdp_name] = round(float(val) / 25.4, 4)
 
     def f(c):
+        st = _read_json(_emulate_path(), {})
+        pm = st.get("printmedia")
+        if pm in ("print", "screen"):
+            try:
+                c.send("Emulation.setEmulatedMedia", {"media": pm})
+            except Exception:
+                pass
         try:
             r = c.send("Page.printToPDF", params)
         except Exception as e:
@@ -1839,7 +1938,83 @@ def _emulate_clear_cmds():
         ("Emulation.setTimezoneOverride", {"timezoneId": ""}, True),
         ("Emulation.setLocaleOverride", {"locale": ""}, True),
         ("Network.setExtraHTTPHeaders", {"headers": {}}, True),
+        ("Emulation.setEmulatedMedia", {"media": ""}, True),
+        ("Emulation.setCPUThrottlingRate", {"rate": 1}, True),
+        ("Network.emulateNetworkConditions", {"offline": False, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1}, True),
     ]
+
+
+def _throttle_ops(profile):
+    if profile == "slow4g":
+        return [
+            ["Emulation.setCPUThrottlingRate", {"rate": 1}, True],
+            ["Network.enable", {}, True],
+            ["Network.emulateNetworkConditions", {"offline": False, "latency": 150, "downloadThroughput": 204800, "uploadThroughput": 86016}, False],
+        ]
+    if profile == "cpu4x":
+        return [
+            ["Emulation.setCPUThrottlingRate", {"rate": 4}, False],
+            ["Network.enable", {}, True],
+            ["Network.emulateNetworkConditions", {"offline": False, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1}, True],
+        ]
+    return [
+        ["Emulation.setCPUThrottlingRate", {"rate": 1}, False],
+        ["Network.enable", {}, True],
+        ["Network.emulateNetworkConditions", {"offline": False, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1}, False],
+    ]
+
+
+def _build_hold_ops(st):
+    ops = []
+    vp = st.get("viewport")
+    preset = st.get("preset")
+    if vp and preset and preset != "desktop":
+        ops.append(["Emulation.setDeviceMetricsOverride", {
+            "width": vp["width"],
+            "height": vp["height"],
+            "deviceScaleFactor": vp.get("dpr", 1),
+            "mobile": bool(vp.get("mobile", False)),
+        }, False])
+        if vp.get("touch") is not None:
+            ops.append(["Emulation.setTouchEmulationEnabled", {"enabled": bool(vp["touch"])}, True])
+    if st.get("touch") is True:
+        ops.append(["Emulation.setTouchEmulationEnabled", {"enabled": True}, True])
+    if st.get("ua"):
+        ops.append(["Emulation.setUserAgentOverride", {"userAgent": st["ua"]}, True])
+    geo = st.get("geo")
+    if isinstance(geo, dict) and "latitude" in geo and "longitude" in geo:
+        ops.append(["Emulation.setGeolocationOverride", {"latitude": geo["latitude"], "longitude": geo["longitude"], "accuracy": 100}, True])
+    if st.get("tz"):
+        ops.append(["Emulation.setTimezoneOverride", {"timezoneId": st["tz"]}, True])
+    if st.get("lang"):
+        ops.append(["Network.setExtraHTTPHeaders", {"headers": {"Accept-Language": st["lang"]}}, True])
+        ops.append(["Emulation.setLocaleOverride", {"locale": st["lang"]}, True])
+    pm = st.get("printmedia")
+    if pm in ("print", "screen"):
+        ops.append(["Emulation.setEmulatedMedia", {"media": pm}, True])
+    thr = st.get("throttle")
+    if isinstance(thr, dict) and thr.get("profile") in ("slow4g", "cpu4x"):
+        ops.extend(_throttle_ops(thr["profile"]))
+    perms = st.get("permissions")
+    if isinstance(perms, dict):
+        for pinfo in perms.values():
+            if isinstance(pinfo, dict) and pinfo.get("permission") and pinfo.get("setting"):
+                ops.append(["Browser.setPermission", {
+                    "permission": dict(pinfo["permission"]),
+                    "setting": pinfo["setting"],
+                    "origin": pinfo.get("origin", ""),
+                }, True])
+    return ops
+
+
+def _sync_state_to_collector(st):
+    if not _is_real_runtime():
+        return
+    ops = _build_hold_ops(st)
+    if ops:
+        _collector_sync_emulation(ops, keep=True)
+    else:
+        _collector_try_request({"cmd": "configure", "clear_emulation": True})
 
 
 def _apply_cdp_ops(c, ops):
@@ -1973,8 +2148,10 @@ def cmd_emulate(args):
 
     if action != "clear" and _is_real_runtime():
         # Keep emulation active across subsequent CLI invocations via the shared collector session.
-        hold_ops = [[m, prm, soft] for m, prm, soft in ops]
-        keep = (action != "desktop") or bool(st.get("geo") or st.get("tz") or st.get("lang"))
+        hold_ops = _build_hold_ops(st)
+        keep = bool(hold_ops) and ((action != "desktop") or bool(st.get("geo") or st.get("tz") or st.get("lang") or st.get("touch") or st.get("printmedia") or st.get("throttle")))
+        if not hold_ops:
+            hold_ops = [[m, prm, soft] for m, prm, soft in ops]
         _collector_sync_emulation(hold_ops, keep=keep)
 
     print(json.dumps(out, ensure_ascii=False))
@@ -2079,6 +2256,9 @@ class CollectorDaemon:
         self.emulation_ops = []
         self.trace_events = []
         self.trace_complete = False
+        self.browser_ws = None
+        self.downloads_dir = None
+        self.download_events = {}
         self._net_lines = 0
         self._console_lines = 0
         self.running = True
@@ -2089,12 +2269,15 @@ class CollectorDaemon:
         return self._id
 
     def cdp_send(self, method, params=None, timeout=15):
+        return self._ws_send(self.ws, method, params=params, timeout=timeout)
+
+    def _ws_send(self, ws_obj, method, params=None, timeout=15):
         mid = self._next_id()
-        self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        ws_obj.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
         deadline = time.time() + timeout
         while True:
             rem = max(0.05, deadline - time.time())
-            raw = self.ws.recv(timeout=rem)
+            raw = ws_obj.recv(timeout=rem)
             m = json.loads(raw)
             if "id" not in m and "method" in m:
                 self.handle_event(m)
@@ -2210,8 +2393,29 @@ class CollectorDaemon:
             elif method == "Tracing.tracingComplete":
                 self.trace_complete = True
 
+        if method == "Browser.downloadWillBegin":
+            guid = params.get("guid") or ""
+            if guid:
+                self.download_events[guid] = {
+                    "guid": guid,
+                    "url": params.get("url", ""),
+                    "suggestedFilename": params.get("suggestedFilename", ""),
+                    "state": "inProgress",
+                    "totalBytes": 0,
+                    "receivedBytes": 0,
+                }
+        elif method == "Browser.downloadProgress":
+            guid = params.get("guid") or ""
+            if guid:
+                ent = self.download_events.setdefault(guid, {"guid": guid})
+                ent["state"] = params.get("state", ent.get("state", "inProgress"))
+                ent["totalBytes"] = params.get("totalBytes", ent.get("totalBytes", 0))
+                ent["receivedBytes"] = params.get("receivedBytes", ent.get("receivedBytes", 0))
+                if params.get("filePath"):
+                    ent["filePath"] = params.get("filePath")
+
     def _maybe_idle_stop(self):
-        return not (self.net or self.console or self.tracing or bool(self.emulation_ops))
+        return not (self.net or self.console or self.tracing or bool(self.emulation_ops) or bool(self.downloads_dir))
 
     def _switch_target_if_needed(self, tid, ws_url):
         if not tid or tid == self.target_id or not ws_url:
@@ -2286,6 +2490,31 @@ class CollectorDaemon:
                         if not soft:
                             raise
                 self.emulation_ops = ops if req.get("keep_emulation", True) else []
+            if "downloads_dir" in req and req["downloads_dir"] is not None:
+                dl_dir = str(req["downloads_dir"])
+                if dl_dir:
+                    bws_url = req.get("browser_ws_url") or ""
+                    if self.browser_ws is None and bws_url:
+                        self.browser_ws = ws_connect({"webSocketDebuggerUrl": bws_url})
+                    if self.browser_ws is not None:
+                        self._ws_send(self.browser_ws, "Browser.setDownloadBehavior", {
+                            "behavior": "allow",
+                            "downloadPath": dl_dir,
+                            "eventsEnabled": True,
+                        })
+                    self.downloads_dir = dl_dir
+                else:
+                    if self.browser_ws is not None:
+                        try:
+                            self._ws_send(self.browser_ws, "Browser.setDownloadBehavior", {"behavior": "default"})
+                        except Exception:
+                            pass
+                        try:
+                            self.browser_ws.close()
+                        except Exception:
+                            pass
+                        self.browser_ws = None
+                    self.downloads_dir = None
             stopping = self._maybe_idle_stop()
             if stopping:
                 self.running = False
@@ -2343,6 +2572,11 @@ class CollectorDaemon:
             if self._maybe_idle_stop():
                 self.running = False
             return {"ok": True, "path": str(out_path), "events": ev_count, "bytes": len(payload.encode("utf-8"))}
+        if cmd == "get_downloads":
+            return {"ok": True, "downloads": list(self.download_events.values())}
+        if cmd == "clear_downloads":
+            self.download_events.clear()
+            return {"ok": True}
         if cmd == "stop":
             self.running = False
             return {"ok": True, "stopping": True}
@@ -2468,6 +2702,7 @@ def cmd__collector(args):
                 "bodies": daemon.bodies,
                 "tracing": daemon.tracing,
                 "emulation": bool(daemon.emulation_ops),
+                "downloads_dir": daemon.downloads_dir,
             })
 
         write_meta()
@@ -2487,6 +2722,24 @@ def cmd__collector(args):
                             break
                         daemon.running = False
                         break
+                if daemon.browser_ws is not None:
+                    for _ in range(50):
+                        try:
+                            raw = daemon.browser_ws.recv(timeout=0.01)
+                            m = json.loads(raw)
+                            if "id" not in m and "method" in m:
+                                daemon.handle_event(m)
+                        except (TimeoutError, IndexError):
+                            break
+                        except Exception as e:
+                            if "timeout" in type(e).__name__.lower() or "timed out" in str(e).lower():
+                                break
+                            try:
+                                daemon.browser_ws.close()
+                            except Exception:
+                                pass
+                            daemon.browser_ws = None
+                            break
                 if not daemon.running:
                     break
                 # 2. Accept IPC requests
@@ -2516,6 +2769,11 @@ def cmd__collector(args):
                             resp = {"ok": False, "error": str(e)}
                         conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
         finally:
+            if daemon.browser_ws is not None:
+                try:
+                    daemon.browser_ws.close()
+                except Exception:
+                    pass
             try:
                 srv.close()
             except Exception:
@@ -2952,6 +3210,1088 @@ def cmd_attr(args):
     with_page(f)
 
 
+def _is_partial_dl(name):
+    return name.endswith((".crdownload", ".tmp", ".part")) or name.startswith(".com.google.Chrome.")
+
+
+def _dir_file_snapshot(dl_dir):
+    snap = {}
+    if not dl_dir.is_dir():
+        return snap
+    for p in dl_dir.iterdir():
+        if p.is_file() and not _is_partial_dl(p.name):
+            try:
+                st = p.stat()
+                snap[p.name] = (st.st_size, st.st_mtime_ns)
+            except OSError:
+                continue
+    return snap
+
+
+def _wait_for_new_download(dl_dir, before, timeout=10.0):
+    """Poll download directory (and collector if running) until a new completed file appears."""
+    t0 = time.monotonic()
+    deadline = t0 + max(0.2, float(timeout))
+    last_candidate = None
+    last_size = -1
+    while time.monotonic() < deadline:
+        partials = [p.name for p in dl_dir.iterdir() if p.is_file() and _is_partial_dl(p.name)] if dl_dir.is_dir() else []
+        now_snap = _dir_file_snapshot(dl_dir)
+        changed = [name for name, sig in now_snap.items() if before.get(name) != sig]
+        if changed and not partials:
+            # Pick newest modified file among changed entries
+            best_p = max((dl_dir / n for n in changed), key=lambda p: p.stat().st_mtime_ns)
+            sz = best_p.stat().st_size
+            if last_candidate == best_p and sz == last_size:
+                return best_p, sz, time.monotonic() - t0
+            last_candidate = best_p
+            last_size = sz
+            time.sleep(0.12)
+            continue
+        time.sleep(0.2)
+    return None, 0, time.monotonic() - t0
+
+
+def _collector_sync_downloads(dl_dir):
+    if not _is_real_runtime():
+        return
+    if not dl_dir:
+        _collector_try_request({"cmd": "configure", "downloads_dir": ""})
+        return
+    ps = pages()
+    if not ps:
+        return
+    _, target = resolve_active(ps)
+    info = _ensure_collector(target)
+    bws_url = _browser_ws_url()
+    _collector_rpc(info, {
+        "cmd": "configure",
+        "targetId": page_id(target),
+        "ws_url": target["webSocketDebuggerUrl"],
+        "downloads_dir": str(dl_dir),
+        "browser_ws_url": bws_url,
+    })
+
+
+def cmd_download(args):
+    if args.target == "dir":
+        sub_val = args.value
+        cfg = load_config()
+        if sub_val is None or sub_val == "status":
+            conf_dir = (cfg.get("downloads") or {}).get("dir")
+            eff_dir = str(_downloads_dir(cfg, create=False))
+            print(json.dumps({
+                "ok": True,
+                "configured": bool(conf_dir),
+                "dir": conf_dir,
+                "effective_dir": eff_dir,
+                "exists": Path(eff_dir).is_dir(),
+            }, ensure_ascii=False))
+            return
+        if sub_val == "clear":
+            cfg.pop("downloads", None)
+            save_config(cfg)
+            try:
+                _apply_download_behavior(None, allow=False)
+            except Exception:
+                pass
+            _collector_sync_downloads("")
+            print(json.dumps({
+                "ok": True,
+                "dir": None,
+                "default_dir": str(_default_downloads_dir()),
+                "cleared": True,
+            }, ensure_ascii=False))
+            return
+        abs_path = str(Path(sub_val).expanduser().resolve())
+        Path(abs_path).mkdir(parents=True, exist_ok=True)
+        _apply_download_behavior(abs_path, allow=True)
+        cfg["downloads"] = {"dir": abs_path}
+        save_config(cfg)
+        _collector_sync_downloads(abs_path)
+        print(json.dumps({"ok": True, "dir": abs_path}, ensure_ascii=False))
+        return
+
+    snap = load_snap()
+    el = find_el(snap, args.target)
+    dl_dir = _downloads_dir(create=True)
+    if _is_real_runtime() and _collector_status():
+        _collector_try_request({"cmd": "clear_downloads"})
+    before = _dir_file_snapshot(dl_dir)
+
+    def run_click_and_wait():
+        def f(c):
+            click_xy(c, el["x"], el["y"], el)
+            found, size, elapsed = _wait_for_new_download(dl_dir, before, timeout=args.timeout)
+            if found is None:
+                out = {
+                    "ok": False,
+                    "ref": args.target,
+                    "dir": str(dl_dir),
+                    "waited_ms": int(round(elapsed * 1000)),
+                    "error": "timeout waiting for download",
+                }
+                print(json.dumps(_with_dialogs(c, out), ensure_ascii=False))
+                sys.exit(1)
+            out = {
+                "ok": True,
+                "ref": args.target,
+                "file": found.name,
+                "path": str(found),
+                "bytes": size,
+                "dir": str(dl_dir),
+            }
+            print(json.dumps(_with_dialogs(c, out), ensure_ascii=False))
+        with_page(f)
+
+    try:
+        with_browser(lambda bc: (
+            bc.send("Browser.setDownloadBehavior", {"behavior": "allow", "downloadPath": str(dl_dir), "eventsEnabled": True}),
+            run_click_and_wait(),
+        ))
+    except SystemExit:
+        raise
+    except Exception:
+        if _is_real_runtime():
+            raise
+        run_click_and_wait()
+
+
+def cmd_downloads(args):
+    if args.dir:
+        target_dir = Path(args.dir).expanduser().resolve()
+        if not target_dir.is_dir():
+            raise SystemExit(f"directorio no encontrado: {args.dir}")
+    else:
+        target_dir = _downloads_dir(create=True)
+    entries = []
+    for p in target_dir.iterdir():
+        if p.is_file():
+            try:
+                st = p.stat()
+                entries.append({"name": p.name, "size": st.st_size, "mtime": int(st.st_mtime)})
+            except OSError:
+                continue
+    entries.sort(key=lambda e: (-e["mtime"], e["name"]))
+    limit = max(0, int(args.limit))
+    shown = entries[:limit]
+    print(json.dumps({
+        "ok": True,
+        "dir": str(target_dir),
+        "count": len(shown),
+        "total": len(entries),
+        "files": shown,
+    }, ensure_ascii=False))
+
+
+def _storage_obj_js(area):
+    return "window.localStorage" if area == "local" else "window.sessionStorage"
+
+
+def cmd_storage(args):
+    scmd = getattr(args, "storage_cmd", None)
+
+    if scmd is None:
+        def f(c):
+            summary = c.ev("""(() => {
+  const dump = (st) => {
+    const keys = [];
+    for (let i = 0; i < st.length; i++) {
+      const k = st.key(i);
+      const v = st.getItem(k);
+      keys.push({key: k, length: v === null ? 0 : v.length});
+    }
+    keys.sort((a, b) => a.key.localeCompare(b.key));
+    return {count: keys.length, keys};
+  };
+  return {
+    origin: location.origin || '',
+    url: location.href || '',
+    local: dump(window.localStorage),
+    session: dump(window.sessionStorage)
+  };
+})()""") or {}
+            url = summary.get("url") or ""
+            cookie_cnt = 0
+            try:
+                ck = c.send("Network.getCookies", {"urls": [url]} if url else {})
+                cookie_cnt = len(ck.get("cookies") or [])
+            except Exception:
+                cookie_cnt = 0
+            print(json.dumps({
+                "origin": summary.get("origin", ""),
+                "local": summary.get("local", {"count": 0, "keys": []}),
+                "session": summary.get("session", {"count": 0, "keys": []}),
+                "cookies": cookie_cnt,
+            }, ensure_ascii=False))
+        with_page(f)
+        return
+
+    if scmd == "get":
+        st_js = _storage_obj_js(args.area)
+        k_js = json.dumps(args.key)
+        show_js = "true" if args.show else "false"
+        def f(c):
+            res = c.ev(f"""(() => {{
+  const s = {st_js};
+  const v = s.getItem({k_js});
+  const exists = v !== null;
+  const out = {{origin: location.origin || '', exists, length: exists ? v.length : 0}};
+  if ({show_js} && exists) out.value = v;
+  return out;
+}})()""") or {}
+            out = {
+                "origin": res.get("origin", ""),
+                "storage": args.area,
+                "key": args.key,
+                "exists": bool(res.get("exists")),
+                "length": int(res.get("length", 0)),
+                "redacted": not bool(args.show),
+            }
+            if args.show and res.get("exists"):
+                out["value"] = res.get("value", "")
+            print(json.dumps(out, ensure_ascii=False))
+        with_page(f)
+        return
+
+    if scmd == "set":
+        st_js = _storage_obj_js(args.area)
+        k_js = json.dumps(args.key)
+        v_js = json.dumps(args.value)
+        def f(c):
+            origin = c.ev(f"(() => {{ {st_js}.setItem({k_js}, {v_js}); return location.origin || ''; }})()") or ""
+            print(json.dumps({
+                "ok": True,
+                "origin": origin,
+                "storage": args.area,
+                "key": args.key,
+                "length": len(args.value),
+            }, ensure_ascii=False))
+        with_page(f)
+        return
+
+    if scmd == "del":
+        st_js = _storage_obj_js(args.area)
+        k_js = json.dumps(args.key)
+        def f(c):
+            res = c.ev(f"(() => {{ const s = {st_js}; const had = s.getItem({k_js}) !== null; s.removeItem({k_js}); return {{origin: location.origin || '', deleted: had}}; }})()") or {}
+            print(json.dumps({
+                "ok": True,
+                "origin": res.get("origin", ""),
+                "storage": args.area,
+                "key": args.key,
+                "deleted": bool(res.get("deleted")),
+            }, ensure_ascii=False))
+        with_page(f)
+        return
+
+    if scmd == "clear":
+        area_js = json.dumps(args.area)
+        def f(c):
+            res = c.ev(f"""(() => {{
+  const target = {area_js};
+  const cleared = {{local: 0, session: 0}};
+  if (target === 'local' || target === 'all') {{
+    cleared.local = window.localStorage.length;
+    window.localStorage.clear();
+  }}
+  if (target === 'session' || target === 'all') {{
+    cleared.session = window.sessionStorage.length;
+    window.sessionStorage.clear();
+  }}
+  return {{origin: location.origin || '', cleared}};
+}})()""") or {}
+            print(json.dumps({
+                "ok": True,
+                "origin": res.get("origin", ""),
+                "target": args.area,
+                "cleared": res.get("cleared", {"local": 0, "session": 0}),
+            }, ensure_ascii=False))
+        with_page(f)
+        return
+
+    if scmd == "export":
+        inc_js = "true" if args.show_values else "false"
+        def f(c):
+            data = c.ev(f"""(() => {{
+  const inc = {inc_js};
+  const dump = (st) => {{
+    const items = [];
+    for (let i = 0; i < st.length; i++) {{
+      const k = st.key(i);
+      const v = st.getItem(k);
+      const ent = {{key: k, length: v === null ? 0 : v.length}};
+      if (inc && v !== null) ent.value = v;
+      items.push(ent);
+    }}
+    items.sort((a, b) => a.key.localeCompare(b.key));
+    return items;
+  }};
+  return {{
+    origin: location.origin || '',
+    local: dump(window.localStorage),
+    session: dump(window.sessionStorage)
+  }};
+}})()""") or {}
+            payload = {
+                "origin": data.get("origin", ""),
+                "exported_at": int(time.time()),
+                "redacted": not bool(args.show_values),
+                "local": data.get("local", []),
+                "session": data.get("session", []),
+            }
+            if args.out:
+                out_p = Path(args.out).expanduser()
+                _write_json(out_p, payload)
+                print(json.dumps({
+                    "ok": True,
+                    "path": str(out_p),
+                    "origin": payload["origin"],
+                    "redacted": payload["redacted"],
+                    "local_count": len(payload["local"]),
+                    "session_count": len(payload["session"]),
+                }, ensure_ascii=False))
+            else:
+                print(json.dumps(payload, ensure_ascii=False))
+        with_page(f)
+        return
+
+    if scmd == "import":
+        in_p = Path(args.path).expanduser()
+        if not in_p.is_file():
+            raise SystemExit(f"archivo no encontrado: {args.path}")
+        try:
+            raw = json.loads(in_p.read_text(encoding="utf-8"))
+        except Exception as e:
+            raise SystemExit(f"JSON invalido en {args.path}: {e}")
+        if not isinstance(raw, dict):
+            raise SystemExit("el archivo de exportacion debe ser un objeto JSON")
+
+        def _extract_pairs(section):
+            pairs = []
+            skipped = 0
+            if isinstance(section, dict):
+                for k, v in section.items():
+                    pairs.append((str(k), "" if v is None else str(v)))
+            elif isinstance(section, list):
+                for ent in section:
+                    if isinstance(ent, dict) and "key" in ent:
+                        if "value" in ent:
+                            pairs.append((str(ent["key"]), "" if ent["value"] is None else str(ent["value"])))
+                        else:
+                            skipped += 1
+            return pairs, skipped
+
+        loc_pairs, loc_skip = _extract_pairs(raw.get("local"))
+        ses_pairs, ses_skip = _extract_pairs(raw.get("session"))
+        skipped = loc_skip + ses_skip
+        loc_js = json.dumps(loc_pairs)
+        ses_js = json.dumps(ses_pairs)
+
+        def f(c):
+            origin = c.ev(f"""(() => {{
+  for (const [k, v] of {loc_js}) window.localStorage.setItem(k, v);
+  for (const [k, v] of {ses_js}) window.sessionStorage.setItem(k, v);
+  return location.origin || '';
+}})()""") or ""
+            out = {
+                "ok": True,
+                "origin": origin,
+                "imported": {"local": len(loc_pairs), "session": len(ses_pairs)},
+                "skipped_redacted": skipped,
+                "keys": {
+                    "local": [k for k, _ in loc_pairs],
+                    "session": [k for k, _ in ses_pairs],
+                },
+            }
+            if args.show:
+                out["values"] = {
+                    "local": {k: v for k, v in loc_pairs},
+                    "session": {k: v for k, v in ses_pairs},
+                }
+            print(json.dumps(out, ensure_ascii=False))
+        with_page(f)
+        return
+
+    if scmd == "idb":
+        target = args.target or "list"
+        if target == "list":
+            def f(c):
+                res = c.ev("""(async () => {
+  const origin = location.origin || '';
+  if (!window.indexedDB || typeof indexedDB.databases !== 'function') {
+    return {supported: false, origin, databases: [], note: 'indexedDB.databases() unavailable'};
+  }
+  try {
+    const dbs = await indexedDB.databases();
+    return {
+      supported: true,
+      origin,
+      databases: (dbs || []).map(d => ({name: d.name || '', version: d.version || 0}))
+    };
+  } catch (e) {
+    return {supported: false, origin, databases: [], note: String(e)};
+  }
+})()""") or {}
+                dbs = res.get("databases") or []
+                out = {
+                    "origin": res.get("origin", ""),
+                    "supported": bool(res.get("supported", False)),
+                    "count": len(dbs),
+                    "databases": dbs,
+                }
+                if res.get("note"):
+                    out["note"] = res["note"]
+                print(json.dumps(out, ensure_ascii=False))
+            with_page(f)
+            return
+
+        db_js = json.dumps(target)
+        def f(c):
+            res = c.ev(f"""(async () => {{
+  const name = {db_js};
+  const origin = location.origin || '';
+  if (!window.indexedDB) return {{ok: false, origin, database: name, exists: false, stores: [], note: 'indexedDB unavailable'}};
+  try {{
+    if (typeof indexedDB.databases === 'function') {{
+      const dbs = await indexedDB.databases();
+      if (!dbs.some(d => d.name === name)) {{
+        return {{ok: true, origin, database: name, exists: false, stores: []}};
+      }}
+    }}
+    return await new Promise((resolve) => {{
+      const timer = setTimeout(() => resolve({{ok: false, origin, database: name, exists: true, stores: [], note: 'timeout opening IndexedDB'}}), 3000);
+      let aborted = false;
+      const req = indexedDB.open(name);
+      req.onupgradeneeded = (ev) => {{
+        aborted = true;
+        try {{ ev.target.transaction.abort(); }} catch (e) {{}}
+      }};
+      req.onerror = () => {{
+        clearTimeout(timer);
+        if (aborted) resolve({{ok: true, origin, database: name, exists: false, stores: []}});
+        else resolve({{ok: false, origin, database: name, exists: false, stores: [], note: String(req.error || 'open failed')}});
+      }};
+      req.onblocked = () => {{
+        clearTimeout(timer);
+        resolve({{ok: false, origin, database: name, exists: true, stores: [], note: 'database blocked'}});
+      }};
+      req.onsuccess = () => {{
+        const db = req.result;
+        const names = Array.from(db.objectStoreNames || []);
+        if (!names.length) {{
+          clearTimeout(timer);
+          db.close();
+          resolve({{ok: true, origin, database: name, exists: true, stores: []}});
+          return;
+        }}
+        try {{
+          const tx = db.transaction(names, 'readonly');
+          const stores = [];
+          let pending = names.length;
+          for (const sn of names) {{
+            const creq = tx.objectStore(sn).count();
+            creq.onsuccess = () => {{
+              stores.push({{name: sn, count: creq.result}});
+              if (--pending === 0) {{
+                clearTimeout(timer);
+                db.close();
+                resolve({{ok: true, origin, database: name, exists: true, stores}});
+              }}
+            }};
+            creq.onerror = () => {{
+              stores.push({{name: sn, count: null}});
+              if (--pending === 0) {{
+                clearTimeout(timer);
+                db.close();
+                resolve({{ok: true, origin, database: name, exists: true, stores}});
+              }}
+            }};
+          }}
+        }} catch (e) {{
+          clearTimeout(timer);
+          db.close();
+          resolve({{ok: false, origin, database: name, exists: true, stores: [], note: String(e)}});
+        }}
+      }};
+    }});
+  }} catch (e) {{
+    return {{ok: false, origin, database: name, exists: false, stores: [], note: String(e)}};
+  }}
+}})()""") or {}
+            print(json.dumps(res, ensure_ascii=False))
+        with_page(f)
+
+
+def cmd_tap(args):
+    snap = load_snap()
+    el = find_el(snap, args.ref)
+    clear_ax()
+    def f(c):
+        _run_action_waits(c, args)
+        ox, oy = _frame_viewport_offset(c)
+        x, y = _scroll_and_measure(c, el)
+        cov = _check_covered_by(c, el, x - ox, y - oy)
+        c.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": round(x, 2), "y": round(y, 2), "id": 0}]})
+        time.sleep(0.05)
+        c.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        s = _wait_after_pointer(c)
+        out = {
+            "tapped": args.ref,
+            "name": el["name"],
+            "x": round(x, 1),
+            "y": round(y, 1),
+            "title": s["title"],
+            "url": s["url"],
+            "count": s["count"],
+        }
+        if cov:
+            out["covered_by"] = cov["tag"]
+            if cov.get("id"):
+                out["covered_by_id"] = cov["id"]
+        print(json.dumps(_with_dialogs(c, out), ensure_ascii=False))
+    with_page(f)
+
+
+def cmd_touchmove(args):
+    snap = load_snap()
+    el_a = find_el(snap, args.ref_a)
+    el_b = find_el(snap, args.ref_b)
+    def f(c):
+        ax, ay = _scroll_and_measure(c, el_a)
+        bx, by = _scroll_and_measure(c, el_b)
+        ax, ay = _scroll_and_measure(c, el_a)
+        _touch_drag(c, ax, ay, bx, by)
+        time.sleep(0.3)
+        s = do_snapshot(c)
+        out = {
+            "touchmoved": [args.ref_a, args.ref_b],
+            "from": [round(ax, 1), round(ay, 1)],
+            "to": [round(bx, 1), round(by, 1)],
+            "title": s["title"],
+            "url": s["url"],
+            "count": s["count"],
+        }
+        print(json.dumps(_with_dialogs(c, out), ensure_ascii=False))
+    with_page(f)
+
+
+def cmd_swipe(args):
+    snap = load_snap()
+    el = find_el(snap, args.ref)
+    dist = float(args.px)
+    deltas = {
+        "left": (-dist, 0.0),
+        "right": (dist, 0.0),
+        "up": (0.0, -dist),
+        "down": (0.0, dist),
+    }
+    dx, dy = deltas[args.direction]
+    def f(c):
+        ax, ay = _scroll_and_measure(c, el)
+        bx = max(1.0, ax + dx)
+        by = max(1.0, ay + dy)
+        _touch_drag(c, ax, ay, bx, by)
+        time.sleep(0.3)
+        s = do_snapshot(c)
+        out = {
+            "swiped": args.ref,
+            "direction": args.direction,
+            "px": dist,
+            "from": [round(ax, 1), round(ay, 1)],
+            "to": [round(bx, 1), round(by, 1)],
+            "title": s["title"],
+            "url": s["url"],
+            "count": s["count"],
+        }
+        print(json.dumps(_with_dialogs(c, out), ensure_ascii=False))
+    with_page(f)
+
+
+def cmd_touchscreen(args):
+    st = _read_json(_emulate_path(), {"active": False, "preset": None})
+    if args.mode == "status":
+        enabled = bool(st.get("touch")) or bool((st.get("viewport") or {}).get("touch"))
+        print(json.dumps({"ok": True, "enabled": enabled}, ensure_ascii=False))
+        return
+    enabled = args.mode == "on"
+    def f(c):
+        c.send("Emulation.setTouchEmulationEnabled", {"enabled": enabled})
+    with_page(f, use_frame=False)
+    if enabled:
+        st["touch"] = True
+        st["active"] = True
+    else:
+        st.pop("touch", None)
+        if isinstance(st.get("viewport"), dict):
+            st["viewport"]["touch"] = False
+        st["active"] = bool(_build_hold_ops(st))
+    st["updated_at"] = int(time.time())
+    _write_json(_emulate_path(), st)
+    _sync_state_to_collector(st)
+    print(json.dumps({"ok": True, "touchscreen": args.mode, "enabled": enabled}, ensure_ascii=False))
+
+
+def cmd_printmedia(args):
+    st = _read_json(_emulate_path(), {"active": False, "preset": None})
+    if args.action == "status":
+        pm = st.get("printmedia")
+        print(json.dumps({"ok": True, "media": pm or "none", "active": bool(pm)}, ensure_ascii=False))
+        return
+    media_val = "" if args.action == "clear" else args.action
+    def f(c):
+        c.send("Emulation.setEmulatedMedia", {"media": media_val})
+    with_page(f, use_frame=False)
+    if media_val:
+        st["printmedia"] = media_val
+        st["active"] = True
+    else:
+        st.pop("printmedia", None)
+        st["active"] = bool(_build_hold_ops(st))
+    st["updated_at"] = int(time.time())
+    _write_json(_emulate_path(), st)
+    _sync_state_to_collector(st)
+    print(json.dumps({"ok": True, "printmedia": args.action, "active": bool(media_val)}, ensure_ascii=False))
+
+
+def cmd_throttle(args):
+    st = _read_json(_emulate_path(), {"active": False, "preset": None})
+    if args.profile == "status":
+        thr = st.get("throttle") or {}
+        print(json.dumps({
+            "ok": True,
+            "active": bool(thr.get("profile")),
+            "profile": thr.get("profile") or "none",
+            "targetId": thr.get("targetId"),
+        }, ensure_ascii=False))
+        return
+    profile = "none" if args.profile in ("none", "clear") else args.profile
+    ops = _throttle_ops(profile)
+    ps = pages()
+    _, target = resolve_active(ps)
+    tid = page_id(target)
+
+    def f(c):
+        _apply_cdp_ops(c, ops)
+
+    with_page(f, use_frame=False)
+    if profile == "none":
+        st.pop("throttle", None)
+        st["active"] = bool(_build_hold_ops(st))
+    else:
+        st["throttle"] = {"profile": profile, "targetId": tid}
+        st["active"] = True
+    st["updated_at"] = int(time.time())
+    _write_json(_emulate_path(), st)
+    _sync_state_to_collector(st)
+    print(json.dumps({
+        "ok": True,
+        "profile": profile,
+        "active": profile != "none",
+        "targetId": tid if profile != "none" else None,
+    }, ensure_ascii=False))
+
+
+def _ax_val(field):
+    if isinstance(field, dict):
+        return field.get("value")
+    return field
+
+
+def _flatten_ax_nodes(raw_nodes, root_backend_id=None, cap=400):
+    """Flatten Accessibility.getFullAXTree nodes, skipping ignored and unnamed generic nodes."""
+    if not raw_nodes:
+        return [], False
+    by_id = {}
+    for n in raw_nodes:
+        nid = n.get("nodeId")
+        if nid is not None:
+            by_id[str(nid)] = n
+
+    start_node = None
+    if root_backend_id is not None:
+        for n in raw_nodes:
+            if n.get("backendDOMNodeId") == root_backend_id:
+                start_node = n
+                break
+        if start_node is None:
+            return [], False
+    else:
+        child_set = {str(cid) for n in raw_nodes for cid in (n.get("childIds") or [])}
+        for n in raw_nodes:
+            if str(n.get("nodeId")) not in child_set:
+                start_node = n
+                break
+        if start_node is None:
+            start_node = raw_nodes[0]
+
+    has_hierarchy = any(n.get("childIds") for n in raw_nodes)
+    out = []
+    truncated = False
+    visited = set()
+
+    def _keep_entry(n):
+        role = str(_ax_val(n.get("role")) or "")
+        name = str(_ax_val(n.get("name")) or "").strip()
+        if n.get("ignored") or role == "InlineTextBox":
+            return False, role, name
+        if role in ("generic", "none", "GenericContainer", "Ignored", "") and not name:
+            return False, role, name
+        return True, role, name
+
+    if not has_hierarchy and root_backend_id is None:
+        for n in raw_nodes:
+            keep, role, name = _keep_entry(n)
+            if not keep:
+                continue
+            if len(out) >= cap:
+                truncated = True
+                break
+            ent = {"nodeId": str(n.get("nodeId", "")), "role": role, "name": name}
+            val = _ax_val(n.get("value"))
+            if val not in (None, ""):
+                ent["value"] = val
+            out.append(ent)
+        return out, truncated
+
+    def walk(node):
+        nonlocal truncated
+        nid = str(node.get("nodeId", ""))
+        if nid in visited:
+            return []
+        visited.add(nid)
+        keep, role, name = _keep_entry(node)
+        if keep:
+            if len(out) >= cap:
+                truncated = True
+                return []
+            ent = {"nodeId": nid, "role": role, "name": name}
+            val = _ax_val(node.get("value"))
+            if val not in (None, ""):
+                ent["value"] = val
+            out.append(ent)
+            kept_children = []
+            for cid in node.get("childIds") or []:
+                ch = by_id.get(str(cid))
+                if ch is not None:
+                    kept_children.extend(walk(ch))
+            if kept_children:
+                ent["children_refs"] = kept_children
+            return [nid]
+        kept_up = []
+        for cid in node.get("childIds") or []:
+            ch = by_id.get(str(cid))
+            if ch is not None:
+                kept_up.extend(walk(ch))
+        return kept_up
+
+    walk(start_node)
+    return out, truncated
+
+
+def _fetch_ax_tree(c, root_ref=None):
+    root_bnid = None
+    if root_ref:
+        snap = load_snap()
+        el = find_el(snap, root_ref)
+        c.send("DOM.enable")
+        obj = c.ev(_find_el_js(el), return_by_value=False)
+        obj_id = (obj or {}).get("objectId")
+        if not obj_id:
+            raise SystemExit(f"elemento no encontrado en DOM para {root_ref}")
+        desc = c.send("DOM.describeNode", {"objectId": obj_id})
+        root_bnid = (desc.get("node") or {}).get("backendNodeId")
+        if not root_bnid:
+            raise SystemExit(f"no se pudo obtener backendNodeId para {root_ref}")
+    try:
+        c.send("Accessibility.enable")
+    except Exception:
+        pass
+    res = c.send("Accessibility.getFullAXTree")
+    raw_nodes = res.get("nodes") or []
+    nodes, truncated = _flatten_ax_nodes(raw_nodes, root_backend_id=root_bnid, cap=400)
+    try:
+        meta = c.ev("({title: document.title || '', url: location.href || ''})") or {}
+    except Exception:
+        meta = {}
+    return {
+        "title": meta.get("title", ""),
+        "url": meta.get("url", ""),
+        "count": len(nodes),
+        "truncated": truncated,
+        "nodes": nodes,
+    }
+
+
+def cmd_ax(args):
+    def f(c):
+        try:
+            payload = _fetch_ax_tree(c, root_ref=args.root)
+        except SystemExit:
+            raise
+        except Exception as e:
+            print(json.dumps({
+                "ok": False,
+                "error": str(e),
+                "fallback": "Usa `hb snapshot` para vista DOM interactiva",
+            }, ensure_ascii=False))
+            sys.exit(1)
+        if args.root:
+            payload["root"] = args.root
+        _write_json(_ax_path(), payload)
+        print(json.dumps(payload, ensure_ascii=False))
+    with_page(f)
+
+
+def cmd_axfind(args):
+    ax_p = _ax_path()
+    data = None
+    if ax_p.exists() and not getattr(args, "live", False):
+        data = _read_json(ax_p, {})
+    if not data or not isinstance(data.get("nodes"), list):
+        def f(c):
+            return _fetch_ax_tree(c)
+        try:
+            data = with_page(f)
+        except Exception as e:
+            print(json.dumps({
+                "ok": False,
+                "query": args.query,
+                "error": str(e),
+                "fallback": "Usa `hb find` tras `hb snapshot` para vista DOM interactiva",
+            }, ensure_ascii=False))
+            sys.exit(1)
+        _write_json(ax_p, data)
+    q = args.query.lower()
+    hits = [n for n in data.get("nodes", []) if q in str(n.get("name") or "").lower()]
+    print(json.dumps({
+        "query": args.query,
+        "count": len(hits),
+        "nodes": hits,
+    }, ensure_ascii=False))
+
+
+def cmd_cache(args):
+    if args.action != "clear":
+        raise SystemExit(f"accion cache desconocida: {args.action}")
+    def f(c):
+        try:
+            c.send("Network.enable")
+        except Exception:
+            pass
+        browser_cleared = False
+        err = None
+        try:
+            c.send("Network.clearBrowserCache")
+            browser_cleared = True
+        except Exception as e:
+            err = str(e)
+        js_res = {}
+        try:
+            js_res = c.ev("""(async () => {
+  const origin = location.origin || '';
+  if (!window.caches || typeof caches.keys !== 'function') {
+    return {origin, supported: false, deleted: []};
+  }
+  const ks = await caches.keys();
+  const deleted = [];
+  for (const k of ks) {
+    try { if (await caches.delete(k)) deleted.push(k); } catch (e) {}
+  }
+  return {origin, supported: true, deleted};
+})()""") or {}
+        except Exception as e:
+            js_res = {"origin": "", "supported": False, "deleted": [], "note": str(e)}
+        deleted = js_res.get("deleted") or []
+        out = {
+            "ok": browser_cleared,
+            "origin": js_res.get("origin", ""),
+            "browser_cache_cleared": browser_cleared,
+            "cache_storage_supported": bool(js_res.get("supported", False)),
+            "deleted_caches": deleted,
+            "deleted_count": len(deleted),
+        }
+        if err:
+            out["error"] = err
+        if js_res.get("note"):
+            out["note"] = js_res["note"]
+        print(json.dumps(out, ensure_ascii=False))
+    with_page(f, use_frame=False)
+
+
+def cmd_perf(args):
+    def f(c):
+        try:
+            c.send("Performance.enable")
+        except Exception:
+            pass
+        res = c.send("Performance.getMetrics")
+        metrics = {}
+        for m in res.get("metrics") or []:
+            if isinstance(m, dict) and "name" in m:
+                metrics[m["name"]] = m.get("value")
+        nav_info = c.ev("""(() => {
+  const nav = (performance.getEntriesByType && performance.getEntriesByType('navigation')[0]) || null;
+  return {
+    title: document.title || '',
+    url: location.href || '',
+    navigation: nav ? {
+      type: nav.type || '',
+      domContentLoaded: Math.round(nav.domContentLoadedEventEnd || 0),
+      loadEvent: Math.round(nav.loadEventEnd || 0),
+      responseEnd: Math.round(nav.responseEnd || 0),
+      duration: Math.round(nav.duration || 0)
+    } : null
+  };
+})()""") or {}
+        print(json.dumps({
+            "title": nav_info.get("title", ""),
+            "url": nav_info.get("url", ""),
+            "metrics": metrics,
+            "navigation": nav_info.get("navigation"),
+        }, ensure_ascii=False))
+    with_page(f, use_frame=False)
+
+
+def cmd_sw(args):
+    def f(c):
+        res = c.ev("""(async () => {
+  const origin = location.origin || '';
+  if (!navigator.serviceWorker || typeof navigator.serviceWorker.getRegistrations !== 'function') {
+    return {supported: false, origin, registrations: []};
+  }
+  try {
+    const regs = await navigator.serviceWorker.getRegistrations();
+    return {
+      supported: true,
+      origin,
+      registrations: regs.map(r => {
+        const sw = r.active || r.waiting || r.installing;
+        return {
+          scope: r.scope || '',
+          state: sw ? (sw.state || '') : 'none',
+          scriptURL: sw ? (sw.scriptURL || '') : '',
+          updateViaCache: r.updateViaCache || ''
+        };
+      })
+    };
+  } catch (e) {
+    return {supported: false, origin, registrations: [], note: String(e)};
+  }
+})()""") or {}
+        regs = res.get("registrations") or []
+        out = {
+            "origin": res.get("origin", ""),
+            "supported": bool(res.get("supported", False)),
+            "count": len(regs),
+            "registrations": regs,
+        }
+        if res.get("note"):
+            out["note"] = res["note"]
+        print(json.dumps(out, ensure_ascii=False))
+    with_page(f, use_frame=False)
+
+
+PERMISSION_MAP = {
+    "geolocation": ({"name": "geolocation"}, "geolocation"),
+    "notifications": ({"name": "notifications"}, "notifications"),
+    "camera": ({"name": "camera"}, "videoCapture"),
+    "microphone": ({"name": "microphone"}, "audioCapture"),
+    "clipboard-read": ({"name": "clipboard-read"}, "clipboardReadWrite"),
+    "clipboard-write": ({"name": "clipboard-write"}, "clipboardSanitizedWrite"),
+    "midi": ({"name": "midi"}, "midi"),
+    "midi-sysex": ({"name": "midi", "sysex": True}, "midiSysex"),
+    "sensors": ({"name": "sensors"}, "sensors"),
+    "idle-detection": ({"name": "idle-detection"}, "idleDetection"),
+    "local-fonts": ({"name": "local-fonts"}, "localFonts"),
+    "window-management": ({"name": "window-management"}, "windowManagement"),
+    "persistent-storage": ({"name": "persistent-storage"}, "durableStorage"),
+    "background-sync": ({"name": "background-sync"}, "backgroundSync"),
+}
+
+
+def cmd_permission(args):
+    pname = (args.name or "").strip().lower()
+    action = (args.action or "").strip().lower()
+    if pname not in PERMISSION_MAP:
+        print(json.dumps({
+            "ok": False,
+            "permission": args.name,
+            "action": action,
+            "error": f"permiso desconocido: {args.name}",
+            "supported": sorted(PERMISSION_MAP.keys()),
+        }, ensure_ascii=False))
+        return
+    desc, grant_type = PERMISSION_MAP[pname]
+
+    def get_origin(c):
+        return c.ev_top("location.origin || ''") or ""
+
+    origin = args.origin or with_page(get_origin, use_frame=False)
+
+    def apply_perm(client):
+        if action == "grant":
+            try:
+                client.send("Browser.setPermission", {"permission": dict(desc), "setting": "granted", "origin": origin})
+            except Exception:
+                params = {"permissions": [grant_type]}
+                if origin:
+                    params["origin"] = origin
+                client.send("Browser.grantPermissions", params)
+        elif action == "deny":
+            client.send("Browser.setPermission", {"permission": dict(desc), "setting": "denied", "origin": origin})
+        elif action == "prompt":
+            client.send("Browser.setPermission", {"permission": dict(desc), "setting": "prompt", "origin": origin})
+        elif action == "reset":
+            try:
+                client.send("Browser.setPermission", {"permission": dict(desc), "setting": "prompt", "origin": origin})
+            except Exception:
+                client.send("Browser.resetPermissions", {})
+
+    try:
+        try:
+            with_browser(apply_perm)
+        except Exception as e_bw:
+            if _is_real_runtime() and "webSocketDebuggerUrl" in str(e_bw):
+                raise
+            with_page(apply_perm, use_frame=False)
+        st = _read_json(_emulate_path(), {"active": False, "preset": None})
+        perms = st.get("permissions") if isinstance(st.get("permissions"), dict) else {}
+        pkey = f"{origin}|{pname}"
+        if action in ("grant", "deny"):
+            perms[pkey] = {
+                "origin": origin,
+                "permission": dict(desc),
+                "setting": "granted" if action == "grant" else "denied",
+            }
+            st["permissions"] = perms
+            st["active"] = True
+        else:
+            perms.pop(pkey, None)
+            if perms:
+                st["permissions"] = perms
+            else:
+                st.pop("permissions", None)
+            st["active"] = bool(_build_hold_ops(st))
+        st["updated_at"] = int(time.time())
+        _write_json(_emulate_path(), st)
+        _sync_state_to_collector(st)
+        print(json.dumps({
+            "ok": True,
+            "permission": pname,
+            "action": action,
+            "origin": origin,
+        }, ensure_ascii=False))
+    except Exception as e:
+        print(json.dumps({
+            "ok": False,
+            "permission": pname,
+            "action": action,
+            "origin": origin,
+            "error": str(e),
+        }, ensure_ascii=False))
+
+
 class _TeeStream:
     def __init__(self, orig, buf):
         self.orig = orig
@@ -3083,6 +4423,42 @@ def main():
     sub.add_parser("meta")
     at_p = sub.add_parser("attr"); at_p.add_argument("ref"); at_p.add_argument("attr")
 
+    dl_p = sub.add_parser("download")
+    dl_p.add_argument("target")
+    dl_p.add_argument("value", nargs="?", default=None)
+    dl_p.add_argument("--timeout", type=float, default=10.0)
+
+    dls_p = sub.add_parser("downloads")
+    dls_p.add_argument("--dir", default="")
+    dls_p.add_argument("--limit", type=int, default=50)
+
+    st_p = sub.add_parser("storage")
+    st_sub = st_p.add_subparsers(dest="storage_cmd")
+    st_g = st_sub.add_parser("get"); st_g.add_argument("area", choices=["local", "session"]); st_g.add_argument("key"); st_g.add_argument("--show", action="store_true")
+    st_s = st_sub.add_parser("set"); st_s.add_argument("area", choices=["local", "session"]); st_s.add_argument("key"); st_s.add_argument("value")
+    st_d = st_sub.add_parser("del"); st_d.add_argument("area", choices=["local", "session"]); st_d.add_argument("key")
+    st_c = st_sub.add_parser("clear"); st_c.add_argument("area", choices=["local", "session", "all"])
+    st_ex = st_sub.add_parser("export"); st_ex.add_argument("--out", default=""); st_ex.add_argument("--show-values", action="store_true")
+    st_im = st_sub.add_parser("import"); st_im.add_argument("path"); st_im.add_argument("--show", action="store_true")
+    st_idb = st_sub.add_parser("idb"); st_idb.add_argument("target", nargs="?", default="list")
+
+    tp_p = sub.add_parser("tap"); tp_p.add_argument("ref")
+    tp_p.add_argument("--wait-text", default=None); tp_p.add_argument("--wait-selector", default=None); tp_p.add_argument("--timeout", type=float, default=15.0)
+    tm_p = sub.add_parser("touchmove"); tm_p.add_argument("ref_a"); tm_p.add_argument("ref_b")
+    swp_p = sub.add_parser("swipe"); swp_p.add_argument("ref"); swp_p.add_argument("direction", choices=["left", "right", "up", "down"]); swp_p.add_argument("px", nargs="?", type=float, default=200.0)
+    ts_p = sub.add_parser("touchscreen"); ts_p.add_argument("mode", choices=["on", "off", "status"])
+
+    pm_p = sub.add_parser("printmedia"); pm_p.add_argument("action", choices=["screen", "print", "clear", "status"])
+    th_p = sub.add_parser("throttle"); th_p.add_argument("profile", choices=["none", "slow4g", "cpu4x", "clear", "status"])
+
+    ax_p = sub.add_parser("ax"); ax_p.add_argument("--root", default=None)
+    axf_p = sub.add_parser("axfind"); axf_p.add_argument("query"); axf_p.add_argument("--live", action="store_true")
+
+    ca_p = sub.add_parser("cache"); ca_p.add_argument("action", choices=["clear"])
+    sub.add_parser("perf")
+    sub.add_parser("sw")
+    pmn_p = sub.add_parser("permission"); pmn_p.add_argument("name"); pmn_p.add_argument("action", choices=["grant", "deny", "prompt", "reset"]); pmn_p.add_argument("--origin", default="")
+
     col_p = sub.add_parser("_collector")
     col_p.add_argument("--ws", required=True)
     col_p.add_argument("--target-id", default="")
@@ -3135,6 +4511,21 @@ def main():
         "images": cmd_images,
         "meta": cmd_meta,
         "attr": cmd_attr,
+        "download": cmd_download,
+        "downloads": cmd_downloads,
+        "storage": cmd_storage,
+        "tap": cmd_tap,
+        "touchmove": cmd_touchmove,
+        "swipe": cmd_swipe,
+        "touchscreen": cmd_touchscreen,
+        "printmedia": cmd_printmedia,
+        "throttle": cmd_throttle,
+        "ax": cmd_ax,
+        "axfind": cmd_axfind,
+        "cache": cmd_cache,
+        "perf": cmd_perf,
+        "sw": cmd_sw,
+        "permission": cmd_permission,
         "_collector": cmd__collector,
     }
 
