@@ -82,6 +82,8 @@ docker exec hermes python3 /opt/data/browser/hb.py touchscreen <on|off|status> |
 docker exec hermes python3 /opt/data/browser/hb.py printmedia <screen|print|clear|status> | throttle <none|slow4g|cpu4x|clear|status>
 docker exec hermes python3 /opt/data/browser/hb.py ax [--root <ref>] | axfind <text>
 docker exec hermes python3 /opt/data/browser/hb.py cache clear | perf | sw | permission <name> <grant|deny|prompt|reset>
+docker exec hermes python3 /opt/data/browser/hb.py batch <file.json|-> [--steps '<json>'] [--dry-run] [--timeout 120]
+docker exec hermes python3 /opt/data/browser/hb.py route "<descripcion de tarea>"
 ```
 
 ## Cookbook de bucles (barato en tokens y determinista)
@@ -124,6 +126,10 @@ docker exec hermes python3 /opt/data/browser/hb.py cache clear | perf | sw | per
     - Prefiere `ax` / `axfind "Texto"` para leer jerarquía semántica (roles, nombres, `children_refs`, tope 400); prefiere `snapshot` para obtener refs `e1..eN` clicables.
 14. **Rendimiento, caché, SW y permisos:**
     - `perf` devuelve métricas CDP + tiempos de navegación (`domContentLoaded`, `loadEvent`); `cache clear` limpia caché de navegador + CacheStorage; `sw` lista service workers; `permission geolocation deny` → `permission geolocation reset` al acabar.
+15. **batch para modelos baratos (y guía de routing):**
+    - Emite el plan JSON **UNA sola vez** (`[{"cmd":"navigate","args":[...]}, {"cmd":"fill","args":[...]}, {"cmd":"click","args":[...]}, {"run":"wait text Listo --timeout 10"}]`), ejecútalo en **una llamada a terminal** (`hb batch plan.json` / `hb batch --steps '...'` / `hb batch -`) y lee el sobre `{ok, steps, failed_step, title, url}`.
+    - Usa `hb route "<tarea>"` para decidir herramienta: **modelo fuerte + extracción one-shot** (`querySelector`, `evaluate`, filas de tabla, JSON/XPath) → `harness` (`browser_exec`); **modelo barato o flujo repetitivo** (login, formularios, checkboxes, dropdowns, clics por texto, goto+wait) → `hb batch`.
+    - Límite de 50 pasos, `--timeout` global (120 s por defecto), `--dry-run` valida comandos/args sin ejecutar. Prohibidos dentro de `batch`: `batch`, `record start/stop/replay`, `_collector`. Si `record` está activo, un `batch` cuenta como 1 entrada.
 
 ## Cuándo NO usarlo
 

@@ -111,6 +111,8 @@ Environment: `HB_CDP` (default `http://127.0.0.1:9224`), `HB_STATE`
 | `perf` | `Performance.getMetrics` + `performance.getEntriesByType('navigation')[0]` summary |
 | `sw` | Best-effort `navigator.serviceWorker.getRegistrations()` summary `[{scope, state, ...}]` |
 | `permission <name> <grant\|deny\|prompt\|reset>` | Manage origin permissions (`Browser.setPermission`/`grantPermissions`); validates known names, soft-fails unknown |
+| `batch [<file.json>\|-] [--steps JSON] [--dry-run] [--timeout S]` | Execute up to 50 steps in-process in ONE call; prints `{ok, steps, failed_step, title, url}` |
+| `route "<task description>"` | Deterministic classifier recommending `hb`, `harness`, or `either` with scores, reasons, and hint |
 
 Refs are per snapshot generation: after any navigation or frame switch, re-run `snapshot`
 (actions auto-snapshot and report the new title/URL).
@@ -149,6 +151,51 @@ Refs are per snapshot generation: after any navigation or frame switch, re-run `
   `STATE/records/<name>.jsonl` after each command (excluding `record` and `_collector`).
   `record replay` re-executes saved `argv` steps sequentially (or prints the plan with
   `--dry-run`).
+
+## Batch sequences & routing (`batch` + `route`)
+
+`hb batch` runs a multi-step sequence in **one process invocation** via in-process dispatch,
+so snapshot/active-tab/frame state stays coherent across steps without spawning Python per step.
+Accepts a JSON file (`hb batch flow.json`), stdin (`hb batch -`), or inline `--steps '<json>'`.
+Each step can be `{"cmd": "fill", "args": ["e2", "tomsmith"]}` or shell-string form
+`{"run": "wait text Welcome --timeout 10"}` (optional `"continue_on_error": true`).
+
+Example 1 — Login flow (`login.json`):
+
+```json
+[
+  {"cmd": "navigate", "args": ["https://the-internet.herokuapp.com/login"]},
+  {"cmd": "fill", "args": ["e2", "tomsmith"]},
+  {"cmd": "fill", "args": ["e3", "SuperSecretPassword!"]},
+  {"cmd": "click", "args": ["e4"]},
+  {"cmd": "wait", "args": ["text", "You logged into a secure area!", "--timeout", "10"]},
+  {"cmd": "text", "args": ["--selector", "#flash"]}
+]
+```
+
+Example 2 — Wikipedia hunt (`wiki.json`):
+
+```json
+[
+  {"run": "navigate https://en.wikipedia.org/wiki/Web_browser"},
+  {"cmd": "snapshot"},
+  {"cmd": "find", "args": ["WorldWideWeb"]},
+  {"cmd": "click", "args": ["e42"]}
+]
+```
+
+`hb batch` validates every subcommand name and argument with `--dry-run` (max 50 steps,
+overall `--timeout` default `120` s; bans `batch`, `record start/stop/replay`, `_collector`),
+caps each step `summary` to ~600 chars (never echoing `fill`/`storage`/`cookies` secret values),
+and counts as ONE `{cmd: "batch", steps: n}` entry when `record` is active.
+
+`hb route "<task>"` gives a deterministic heuristic recommendation (`hb`, `harness`, or `either`):
+
+| Scenario / Model | Recommended | Why |
+|---|---|---|
+| Cheap/fast model, form fills, login, checkboxes/dropdowns, uploads, click-by-text, goto+wait, repeatable/recordable flows | `hb` (`hb batch`) | Emit a JSON plan once; no JS/DOM coding loop |
+| Strong coding model, one-shot structured DOM scraping (`querySelector`, `evaluate`, table rows, custom JS/XPath) | `harness` (`browser_exec`) | 1–2 direct JS evaluation calls extract full datasets |
+| Simple page inspection ("mira la página") | `either` | `hb snapshot`/`text` or `browser_exec` both work |
 
 ## Known limits
 

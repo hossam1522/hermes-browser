@@ -5,7 +5,7 @@ Commands print compact JSON. Refs (e1, e2...) are stable within a snapshot gener
 like Claude-in-Chrome element ids. CDP endpoint: HB_CDP env (default http://127.0.0.1:9224).
 State: snapshot json in HB_STATE env (default ~/.cache/hermes-browser/<port>/).
 """
-import argparse, base64, io, json, os, re, secrets, socket, subprocess, sys, time, urllib.parse, urllib.request
+import argparse, base64, contextlib, io, json, os, re, secrets, shlex, socket, subprocess, sys, time, unicodedata, urllib.parse, urllib.request
 from collections import deque
 from pathlib import Path
 
@@ -2972,6 +2972,9 @@ def _record_extract_summary(output_text, exit_code):
             for k in ("title", "url", "count", "error"):
                 if k in obj and obj[k] is not None:
                     summary[k] = obj[k]
+            if isinstance(obj.get("steps"), list) and "failed_step" in obj:
+                summary["cmd"] = "batch"
+                summary["steps"] = len(obj["steps"])
             return summary
     except Exception:
         pass
@@ -4305,7 +4308,402 @@ class _TeeStream:
         self.orig.flush()
 
 
-def main():
+_BATCH_MAX_STEPS = 50
+_BATCH_SUMMARY_CAP = 600
+_BATCH_BANNED_CMDS = frozenset({"batch", "_collector", "replay"})
+_BATCH_SKIP_KEYS = frozenset({
+    "elements", "nodes", "entries", "requests", "cookies",
+    "local", "session", "postData", "body", "headers",
+    "links", "images", "options", "tabs", "records", "traceEvents",
+})
+_BATCH_SECRET_VALUE_CMDS = frozenset({"fill", "storage", "cookies", "cookie-set"})
+
+
+def _batch_err(msg, **extra):
+    out = {"ok": False, "error": msg, **extra}
+    print(json.dumps(out, ensure_ascii=False))
+    sys.exit(1)
+
+
+def _batch_parse_steps(raw_steps, parser, sub):
+    if not isinstance(raw_steps, list):
+        _batch_err("batch espera un array JSON de pasos")
+    if len(raw_steps) > _BATCH_MAX_STEPS:
+        _batch_err(f"demasiados pasos ({len(raw_steps)} > {_BATCH_MAX_STEPS})")
+
+    valid_cmds = sorted(k for k in sub.choices.keys() if k not in ("batch", "_collector"))
+    normalized = []
+
+    for idx, item in enumerate(raw_steps, start=1):
+        if not isinstance(item, dict):
+            _batch_err(f"paso {idx} debe ser un objeto JSON", step=idx)
+        if "run" in item and "cmd" in item:
+            _batch_err(f"paso {idx} no puede incluir 'cmd' y 'run' a la vez", step=idx)
+
+        if "run" in item:
+            run_str = item.get("run")
+            if not isinstance(run_str, str) or not run_str.strip():
+                _batch_err(f"paso {idx} tiene 'run' vacio o invalido", step=idx)
+            try:
+                tokens = shlex.split(run_str)
+            except ValueError as e:
+                _batch_err(f"paso {idx} error shlex en 'run': {e}", step=idx)
+            if not tokens:
+                _batch_err(f"paso {idx} 'run' vacio", step=idx)
+            cmd = tokens[0]
+            step_args = tokens[1:]
+        elif "cmd" in item:
+            raw_cmd = item.get("cmd")
+            if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+                _batch_err(f"paso {idx} tiene 'cmd' vacio o invalido", step=idx)
+            cmd = raw_cmd.strip()
+            raw_args = item.get("args", [])
+            if raw_args is None:
+                raw_args = []
+            if not isinstance(raw_args, list):
+                _batch_err(f"paso {idx} ({cmd}) 'args' debe ser una lista", step=idx, cmd=cmd)
+            step_args = []
+            for a in raw_args:
+                if a is None or isinstance(a, (dict, list)):
+                    _batch_err(f"paso {idx} ({cmd}) argumento invalido en 'args'", step=idx, cmd=cmd)
+                step_args.append(str(a))
+        else:
+            _batch_err(f"paso {idx} debe incluir 'cmd' o 'run'", step=idx)
+
+        if cmd in _BATCH_BANNED_CMDS or (
+            cmd == "record" and (not step_args or step_args[0] in ("start", "stop", "replay"))
+        ):
+            _batch_err(f"comando prohibido en batch (paso {idx}): {cmd}", step=idx, cmd=cmd)
+
+        if cmd not in sub.choices:
+            _batch_err(
+                f"comando desconocido en paso {idx}: {cmd}",
+                step=idx,
+                cmd=cmd,
+                valid_commands=valid_cmds,
+            )
+
+        err_buf = io.StringIO()
+        out_buf = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err_buf), contextlib.redirect_stdout(out_buf):
+                parsed_args = parser.parse_args([cmd, *step_args])
+        except SystemExit:
+            msg = (err_buf.getvalue() or out_buf.getvalue() or f"argumentos invalidos en paso {idx}").strip()
+            _batch_err(f"paso {idx} ({cmd}): {msg}", step=idx, cmd=cmd)
+
+        normalized.append({
+            "n": idx,
+            "cmd": cmd,
+            "args": step_args,
+            "parsed": parsed_args,
+            "continue_on_error": bool(item.get("continue_on_error", False)),
+        })
+
+    return normalized
+
+
+def _batch_cap_summary(summary, limit=_BATCH_SUMMARY_CAP):
+    s = json.dumps(summary, ensure_ascii=False)
+    if len(s) <= limit:
+        return summary
+
+    # First trim list fields (e.g. matches) while preserving ok/count.
+    for list_key in ("matches", "items", "in_view_refs", "dialogs", "names"):
+        val = summary.get(list_key)
+        while isinstance(val, list) and len(val) > 1 and len(json.dumps(summary, ensure_ascii=False)) > limit:
+            val.pop()
+            summary["truncated"] = True
+        if isinstance(val, list) and len(json.dumps(summary, ensure_ascii=False)) > limit:
+            summary.pop(list_key, None)
+            summary["truncated"] = True
+
+    # Next trim long string values.
+    while len(json.dumps(summary, ensure_ascii=False)) > limit:
+        str_keys = [k for k, v in summary.items() if isinstance(v, str) and len(v) > 24]
+        if not str_keys:
+            break
+        k = max(str_keys, key=lambda key: len(summary[key]))
+        cur = summary[k]
+        excess = len(json.dumps(summary, ensure_ascii=False)) - limit
+        new_len = max(16, len(cur) - excess - 6)
+        summary[k] = cur[:new_len] + "..."
+
+    # Last resort: drop secondary keys while keeping ok/error/title/url/count.
+    keep = {"ok", "error", "title", "url", "count", "filled", "clicked", "text", "output"}
+    for k in [key for key in list(summary.keys()) if key not in keep]:
+        if len(json.dumps(summary, ensure_ascii=False)) <= limit:
+            break
+        summary.pop(k, None)
+
+    return summary
+
+
+def _batch_extract_summary(cmd, stdout_text, stderr_text, step_code, step_exc):
+    step_ok = (step_code == 0) and (step_exc is None)
+    lines = [ln.strip() for ln in (stdout_text or "").splitlines() if ln.strip()]
+    parsed = None
+    if lines:
+        raw_out = "\n".join(lines)
+        try:
+            parsed = json.loads(raw_out)
+        except Exception:
+            try:
+                parsed = json.loads(lines[-1])
+            except Exception:
+                parsed = None
+
+    if isinstance(parsed, dict):
+        summary = {}
+        for k, v in parsed.items():
+            if k in _BATCH_SKIP_KEYS or k == "values":
+                continue
+            if k == "value" and cmd in _BATCH_SECRET_VALUE_CMDS:
+                continue
+            if isinstance(v, dict):
+                compact_d = {dk: dv for dk, dv in v.items() if not isinstance(dv, (dict, list))}
+                if compact_d:
+                    summary[k] = compact_d
+            elif isinstance(v, list):
+                if k in ("matches", "dialogs", "in_view_refs", "names"):
+                    summary[k] = v[:5]
+                else:
+                    summary[f"{k}_count"] = len(v)
+            else:
+                summary[k] = v
+        summary["ok"] = (bool(summary["ok"]) and step_ok) if "ok" in summary else step_ok
+    elif isinstance(parsed, list):
+        compact_items = []
+        for item in parsed[:10]:
+            if isinstance(item, dict):
+                compact = {k: item[k] for k in ("ref", "role", "name", "tag", "id", "href", "type") if item.get(k)}
+                compact_items.append(compact or item)
+            else:
+                compact_items.append(item)
+        summary = {"ok": step_ok, "count": len(parsed), "matches": compact_items}
+        if len(parsed) > len(compact_items):
+            summary["truncated"] = True
+    elif lines and parsed is not None:
+        summary = {"ok": step_ok, "result": parsed}
+    else:
+        summary = {"ok": step_ok}
+        txt = (stdout_text or "").strip()
+        if txt:
+            summary["text" if cmd == "text" else "output"] = txt[:450]
+
+    if not step_ok and "error" not in summary:
+        err_msg = step_exc or (stderr_text or "").strip() or (stdout_text or "").strip() or f"exit {step_code}"
+        summary["error"] = err_msg[:300]
+
+    return _batch_cap_summary(summary)
+
+
+def cmd_batch(args):
+    if args.steps is not None and args.source is not None:
+        _batch_err("usa <file.json>/'-' o --steps, no ambos")
+    if args.steps is None and args.source is None:
+        _batch_err("indica <file.json>, '-' para stdin, o --steps '<json>'")
+    if args.timeout <= 0:
+        _batch_err("--timeout debe ser mayor que 0")
+
+    if args.steps is not None:
+        raw_text = args.steps
+    elif args.source == "-":
+        raw_text = sys.stdin.read()
+    else:
+        src_path = Path(args.source)
+        if not src_path.is_file():
+            _batch_err(f"archivo no encontrado: {args.source}")
+        raw_text = src_path.read_text(encoding="utf-8")
+
+    try:
+        raw_steps = json.loads(raw_text)
+    except json.JSONDecodeError as e:
+        _batch_err(f"JSON invalido: {e}")
+
+    parser, sub, dispatch = _build_parser()
+    steps = _batch_parse_steps(raw_steps, parser, sub)
+
+    if args.dry_run:
+        plan = [
+            {
+                "n": st["n"],
+                "cmd": st["cmd"],
+                "args": st["args"],
+                **({"continue_on_error": True} if st["continue_on_error"] else {}),
+            }
+            for st in steps
+        ]
+        print(json.dumps({
+            "ok": True,
+            "dry_run": True,
+            "count": len(plan),
+            "timeout": args.timeout,
+            "steps": plan,
+        }, ensure_ascii=False))
+        return
+
+    t_batch_start = time.monotonic()
+    results = []
+    failed_step = None
+    last_title = ""
+    last_url = ""
+
+    for st in steps:
+        elapsed = time.monotonic() - t_batch_start
+        if elapsed >= args.timeout:
+            step_res = {
+                "n": st["n"],
+                "cmd": st["cmd"],
+                "ok": False,
+                "ms": 0,
+                "summary": {"ok": False, "error": f"batch timeout ({args.timeout}s) tras {round(elapsed, 2)}s"},
+            }
+            results.append(step_res)
+            if failed_step is None:
+                failed_step = st["n"]
+            break
+
+        step_out = io.StringIO()
+        step_err = io.StringIO()
+        step_code = 0
+        step_exc = None
+        t_step = time.monotonic()
+        try:
+            with contextlib.redirect_stdout(step_out), contextlib.redirect_stderr(step_err):
+                dispatch[st["cmd"]](st["parsed"])
+        except SystemExit as e:
+            if isinstance(e.code, int):
+                step_code = e.code
+            elif e.code is None:
+                step_code = 0
+            else:
+                step_code = 1
+                step_exc = str(e.code)
+        except Exception as e:
+            step_code = 1
+            step_exc = f"{type(e).__name__}: {e}"
+        step_ms = int(round((time.monotonic() - t_step) * 1000))
+
+        summary = _batch_extract_summary(
+            st["cmd"],
+            step_out.getvalue(),
+            step_err.getvalue(),
+            step_code,
+            step_exc,
+        )
+        step_ok = bool(summary.get("ok", False)) and (step_code == 0)
+        if isinstance(summary.get("title"), str):
+            last_title = summary["title"]
+        if isinstance(summary.get("url"), str):
+            last_url = summary["url"]
+
+        results.append({
+            "n": st["n"],
+            "cmd": st["cmd"],
+            "ok": step_ok,
+            "ms": step_ms,
+            "summary": summary,
+        })
+        if not step_ok:
+            if failed_step is None:
+                failed_step = st["n"]
+            if not st["continue_on_error"]:
+                break
+
+    if not last_title and not last_url:
+        snap = _read_json(_snap_path(), {})
+        if isinstance(snap, dict):
+            last_title = str(snap.get("title", "") or "")
+            last_url = str(snap.get("url", "") or "")
+
+    all_ok = all(r["ok"] for r in results) and (len(results) == len(steps))
+    out = {
+        "ok": all_ok,
+        "steps": results,
+        "failed_step": failed_step,
+        "title": last_title,
+        "url": last_url,
+    }
+    print(json.dumps(out, ensure_ascii=False))
+    if not all_ok:
+        sys.exit(1)
+
+
+_ROUTE_HB_RULES = (
+    (r"\b(?:login|log\s+in|sign\s+in|iniciar\s+sesion|inicia\s+sesion|autentic\w*)\b", 2, "hb: login/autenticacion"),
+    (r"\b(?:form|forms|formulario|formularios|rellena\w*|fill|type|escribe|escribir|campo|campos|field|fields|usuario|username|password|contrasena|credencial\w*|vault|browser_vault)\b", 2, "hb: campos de formulario/credenciales"),
+    (r"\b(?:checkbox|casilla|check|uncheck|marca|desmarca|radio|dropdown|select|combobox|elige|choose|opcion|option)\b", 2, "hb: checkbox/dropdown/select"),
+    (r"\b(?:upload|sube|subir|adjunta\w*|archivo|descarga|download)\b", 2, "hb: upload/download"),
+    (r"\b(?:haz\s+clic|clic\w*|click\w*|pulsa\w*|presiona\w*|press|hover|scroll|drag|arrastra\w*|tap|swipe)\b", 2, "hb: interaccion por texto/ref"),
+    (r"\b(?:navigate|navega\w*|goto|ve\s+a|abre|abrir|wait|espera\w*|tab|pestana\w*|iframe|frame|dialog\w*|alert|confirm|cookie\w*|storage|submit|envia\w*|guardar)\b", 1, "hb: navegacion/espera/estado"),
+    (r"\b(?:repeatable|repetible|record|graba\w*|replay|batch|flujo|paso\s+a\s+paso|step\s+by\s+step|snapshot|refs?)\b", 2, "hb: flujo repetible/grabable"),
+)
+
+_ROUTE_HARNESS_RULES = (
+    (r"\b(?:queryselector(?:all)?|getelementbyid|getelementsby\w*|document\.|window\.)\b", 3, "harness: API DOM directa (querySelector/document)"),
+    (r"\b(?:eval|evaluate|javascript|custom\s+js|js|script|codigo|code|programa\w*)\b", 2, "harness: evaluacion/script JS"),
+    (r"\b(?:selectors?|css\s+selector|xpath)\b", 2, "harness: selectores CSS/XPath"),
+    (r"\b(?:scrap\w*|raspa\w*|extrae\w*|extract\w*|parse\w*)\b", 2, "harness: extraccion/scraping"),
+    (r"\b(?:table\s+rows?|filas?|tablas?|all\s+rows|structured|json|csv|dom|innerhtml|outerhtml|dataset|computedstyle)\b", 2, "harness: datos estructurados/filas"),
+    (r"\b(?:bucle|loop|itera\w*|foreach|regex|agrega\w*|aggregate)\b", 2, "harness: logica/iteracion programatica"),
+)
+
+
+def _route_normalize(text):
+    norm = unicodedata.normalize("NFKD", text or "")
+    stripped = "".join(ch for ch in norm if not unicodedata.combining(ch))
+    return stripped.lower()
+
+
+def classify_route(task_text):
+    norm = _route_normalize(task_text)
+    score_hb = 0
+    score_harness = 0
+    reasons = []
+
+    for pat, weight, label in _ROUTE_HB_RULES:
+        if re.search(pat, norm):
+            score_hb += weight
+            reasons.append(label)
+
+    for pat, weight, label in _ROUTE_HARNESS_RULES:
+        if re.search(pat, norm):
+            score_harness += weight
+            reasons.append(label)
+
+    if score_hb == 0 and score_harness == 0:
+        recommend = "either"
+        reasons.append("sin senales fuertes de DOM/JS ni de formulario/interaccion")
+    elif abs(score_hb - score_harness) <= 1 and score_hb > 0 and score_harness > 0:
+        recommend = "either"
+    elif score_hb > score_harness:
+        recommend = "hb"
+    else:
+        recommend = "harness"
+
+    if recommend == "hb":
+        hint = "Usa hb (o hb batch para secuencias en 1 llamada): ideal para modelos baratos/rapidos y flujos de formularios, clics y esperas sin programar DOM."
+    elif recommend == "harness":
+        hint = "Usa browser_exec (harness): ideal con un modelo fuerte programando JS/DOM (querySelector/evaluate) para extraccion estructurada en 1-2 llamadas."
+    else:
+        hint = "Cualquiera sirve: usa hb (batch) para modelos baratos o flujos repetibles/grabables; usa browser_exec si un modelo fuerte va a extraer datos con JS."
+
+    return {
+        "recommend": recommend,
+        "score_hb": score_hb,
+        "score_harness": score_harness,
+        "reasons": reasons,
+        "hint": hint,
+    }
+
+
+def cmd_route(args):
+    task_text = " ".join(args.task) if isinstance(args.task, list) else str(args.task or "")
+    print(json.dumps(classify_route(task_text), ensure_ascii=False))
+
+
+def _build_parser():
     p = argparse.ArgumentParser(prog="hb", description="Hermes browser CLI (CDP, refs estables)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -4463,7 +4861,15 @@ def main():
     col_p.add_argument("--ws", required=True)
     col_p.add_argument("--target-id", default="")
 
-    args = p.parse_args()
+    bt_p = sub.add_parser("batch")
+    bt_p.add_argument("source", nargs="?", default=None)
+    bt_p.add_argument("--steps", default=None)
+    bt_p.add_argument("--dry-run", action="store_true")
+    bt_p.add_argument("--timeout", type=float, default=120.0)
+
+    rt_p = sub.add_parser("route")
+    rt_p.add_argument("task", nargs="+")
+
     dispatch = {
         "snapshot": cmd_snapshot,
         "text": cmd_text,
@@ -4527,7 +4933,15 @@ def main():
         "sw": cmd_sw,
         "permission": cmd_permission,
         "_collector": cmd__collector,
+        "batch": cmd_batch,
+        "route": cmd_route,
     }
+    return p, sub, dispatch
+
+
+def main():
+    p, _, dispatch = _build_parser()
+    args = p.parse_args()
 
     rec_name = _active_record_name() if args.cmd not in ("record", "_collector") else None
     if not rec_name:
@@ -4550,12 +4964,16 @@ def main():
     finally:
         sys.stdout = orig_stdout
         ms = int(round((time.monotonic() - t0) * 1000))
+        rec_summary = _record_extract_summary(rec_buf.getvalue(), exit_code)
         entry = {
             "ts": round(time.time(), 3),
             "argv": list(sys.argv[1:]),
-            "summary": _record_extract_summary(rec_buf.getvalue(), exit_code),
+            "summary": rec_summary,
             "ms": ms,
         }
+        if args.cmd == "batch":
+            entry["cmd"] = "batch"
+            entry["steps"] = rec_summary.get("steps", 0)
         rec_file = _records_dir() / f"{rec_name}.jsonl"
         rec_file.parent.mkdir(parents=True, exist_ok=True)
         with rec_file.open("a", encoding="utf-8") as fh:
