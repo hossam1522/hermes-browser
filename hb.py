@@ -2969,8 +2969,8 @@ def _record_extract_summary(output_text, exit_code):
         if isinstance(obj, dict):
             if "ok" in obj:
                 summary["ok"] = bool(obj["ok"]) and (exit_code == 0)
-            for k in ("title", "url", "count", "error"):
-                if k in obj and obj[k] is not None:
+            for k in ("title", "url", "count", "error", "name", "role", "href"):
+                if k in obj and obj[k] is not None and obj[k] != "":
                     summary[k] = obj[k]
             if isinstance(obj.get("steps"), list) and "failed_step" in obj:
                 summary["cmd"] = "batch"
@@ -3041,11 +3041,28 @@ def cmd_record(args):
             print(json.dumps({"dry_run": True, "path": str(rec_file), "steps": len(plan), "plan": plan}, ensure_ascii=False))
             return
         env = {**os.environ, "HB_CDP": CDP, "HB_STATE": str(_state_dir())}
+        parser, _, _ = _build_parser()
         results = []
         all_ok = True
         for item in plan:
+            step_argv = list(item["argv"])
+            if step_argv:
+                try:
+                    parsed_step = parser.parse_args(step_argv)
+                    sym_err = _resolve_parsed_symbolic_refs(parsed_step, step_argv)
+                except SystemExit:
+                    sym_err = None
+                if sym_err is not None:
+                    results.append({
+                        "step": item["step"],
+                        "argv": item["argv"],
+                        "returncode": 1,
+                        "summary": {"ok": False, **sym_err},
+                    })
+                    all_ok = False
+                    break
             proc = subprocess.run(
-                [sys.executable, str(Path(__file__).resolve()), *item["argv"]],
+                [sys.executable, str(Path(__file__).resolve()), *step_argv],
                 capture_output=True,
                 text=True,
                 env=env,
@@ -4317,12 +4334,347 @@ _BATCH_SKIP_KEYS = frozenset({
     "links", "images", "options", "tabs", "records", "traceEvents",
 })
 _BATCH_SECRET_VALUE_CMDS = frozenset({"fill", "storage", "cookies", "cookie-set"})
+_BATCH_SINGLE_REF_CMDS = frozenset({
+    "click", "type", "fill", "check", "uncheck", "select",
+    "options", "choose", "press", "hover", "upload", "attr", "tap", "swipe",
+})
+_BATCH_PAIR_REF_CMDS = frozenset({"drag", "touchmove"})
+_REF_RE = re.compile(r"^e\d+$")
+_ROLE_HINT_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]*$")
+_VAR_REF_RE = re.compile(r"\$\$([A-Za-z0-9_.]+)|\$(prev|[1-9][0-9]*)\.([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)")
 
 
 def _batch_err(msg, **extra):
     out = {"ok": False, "error": msg, **extra}
     print(json.dumps(out, ensure_ascii=False))
     sys.exit(1)
+
+
+def _el_matches_role(el, role_hint):
+    hint = (role_hint or "").strip().lower()
+    if not hint:
+        return True
+    role = (el.get("role") or "").strip().lower()
+    tag = (el.get("tag") or "").strip().lower()
+    etype = (el.get("type") or "").strip().lower()
+    if hint in (role, tag, etype):
+        return True
+    if role.startswith(hint + "[") or f"[{hint}]" in role:
+        return True
+    if hint == "textbox":
+        return tag == "textarea" or (tag == "input" and etype in ("text", "email", "password", "search", "tel", "url", "number", ""))
+    if hint == "button":
+        return tag == "button" or role == "button" or (tag == "input" and etype in ("submit", "button", "reset"))
+    if hint == "link":
+        return tag == "a" or role == "link"
+    if hint == "checkbox":
+        return role == "checkbox" or (tag == "input" and etype == "checkbox")
+    if hint == "radio":
+        return role == "radio" or (tag == "input" and etype == "radio")
+    return False
+
+
+def _snap_candidate_names(snap, role_hint=None, limit=10):
+    if not isinstance(snap, dict):
+        return []
+    els = snap.get("elements") or []
+    if not isinstance(els, list):
+        return []
+
+    def collect(filtered):
+        out = []
+        seen = set()
+        for el in sorted(filtered, key=lambda e: 0 if e.get("visible", True) else 1):
+            nm = (el.get("name") or "").strip()
+            if nm and nm not in seen:
+                seen.add(nm)
+                out.append(nm)
+                if len(out) >= limit:
+                    break
+        return out
+
+    if role_hint:
+        role_els = [e for e in els if _el_matches_role(e, role_hint)]
+        names = collect(role_els)
+        if names:
+            return names
+    return collect(els)
+
+
+def _resolve_symbolic_ref(spec, snap):
+    """Resolve '@text' / '@text#rolehint' against snapshot elements, or unescape '@@literal'."""
+    if not isinstance(spec, str):
+        return True, spec, None
+    if spec.startswith("@@"):
+        return True, "@" + spec[2:], None
+    if not spec.startswith("@"):
+        return True, spec, None
+
+    raw_body = spec[1:]
+    role_hint = None
+    text_query = raw_body
+    if "#" in raw_body:
+        left, right = raw_body.rsplit("#", 1)
+        if right and _ROLE_HINT_RE.match(right):
+            text_query = left
+            role_hint = right.lower()
+
+    needle = text_query.strip().lower()
+    if not needle:
+        return False, None, {
+            "error": f"symbolic ref not found: {spec}",
+            "candidates": _snap_candidate_names(snap, role_hint),
+        }
+
+    if not isinstance(snap, dict) or not isinstance(snap.get("elements"), list):
+        return False, None, {"error": f"symbolic ref not found: {spec}", "candidates": []}
+
+    matches = []
+    for idx, el in enumerate(snap["elements"]):
+        if role_hint and not _el_matches_role(el, role_hint):
+            continue
+        name_val = (el.get("name") or "").strip().lower()
+        alt_vals = [
+            (el.get(k) or "").strip().lower()
+            for k in ("label", "placeholder", "id", "name_attr")
+            if (el.get(k) or "").strip()
+        ]
+        if name_val == needle:
+            tier = 0
+        elif needle in name_val:
+            tier = 1
+        elif any(a == needle for a in alt_vals):
+            tier = 2
+        elif any(needle in a for a in alt_vals):
+            tier = 3
+        else:
+            continue
+        vis_rank = 0 if el.get("visible", True) else 1
+        matches.append((vis_rank, tier, idx, el))
+
+    if not matches:
+        return False, None, {
+            "error": f"symbolic ref not found: {spec}",
+            "candidates": _snap_candidate_names(snap, role_hint),
+        }
+
+    matches.sort(key=lambda t: (t[0], t[1], t[2]))
+    best_el = matches[0][3]
+    ref_val = best_el.get("ref")
+    if not ref_val:
+        return False, None, {
+            "error": f"symbolic ref not found: {spec}",
+            "candidates": _snap_candidate_names(snap, role_hint),
+        }
+    return True, ref_val, None
+
+
+def _ref_attrs_for_parsed(parsed):
+    cmd = getattr(parsed, "cmd", None)
+    if cmd in _BATCH_SINGLE_REF_CMDS:
+        return ["ref"]
+    if cmd in _BATCH_PAIR_REF_CMDS:
+        return ["ref_a", "ref_b"]
+    if cmd == "scroll" and getattr(parsed, "dy", None) is None and getattr(parsed, "target", None) not in ("top", "bottom", None):
+        return ["target"]
+    if cmd == "download" and getattr(parsed, "target", None) not in ("dir", None):
+        return ["target"]
+    if cmd == "ax" and getattr(parsed, "root", None) is not None:
+        return ["root"]
+    return []
+
+
+def _resolve_parsed_symbolic_refs(parsed, arg_list=None):
+    """Resolve symbolic @refs on `parsed` (and optionally `arg_list`) against latest snapshot.json."""
+    ref_attrs = _ref_attrs_for_parsed(parsed)
+    needs_snap = any(
+        isinstance(getattr(parsed, attr, None), str)
+        and getattr(parsed, attr).startswith("@")
+        and not getattr(parsed, attr).startswith("@@")
+        for attr in ref_attrs
+    )
+    snap = _read_json(_snap_path(), {}) if needs_snap else None
+
+    for attr in ref_attrs:
+        val = getattr(parsed, attr, None)
+        if not isinstance(val, str) or not val.startswith("@"):
+            continue
+        ok, resolved, err = _resolve_symbolic_ref(val, snap)
+        if not ok:
+            return err
+        setattr(parsed, attr, resolved)
+        if arg_list is not None:
+            for i, raw_a in enumerate(arg_list):
+                if raw_a == val:
+                    arg_list[i] = resolved
+                    break
+
+    # Unescape leading @@literal on non-ref string args as well.
+    ref_attr_set = set(ref_attrs)
+    for k, v in vars(parsed).items():
+        if k in ref_attr_set or k == "cmd":
+            continue
+        if isinstance(v, str) and v.startswith("@@"):
+            setattr(parsed, k, "@" + v[2:])
+    return None
+
+
+def _batch_subst_vars(step_args, results):
+    """Substitute $prev.<key> and $<n>.<key> references using prior step summaries."""
+    if not step_args or not any("$" in a for a in step_args):
+        return list(step_args), None
+
+    out_args = []
+    for raw_arg in step_args:
+        if "$" not in raw_arg:
+            out_args.append(raw_arg)
+            continue
+
+        err_msg = None
+
+        def _repl(m):
+            nonlocal err_msg
+            if err_msg is not None:
+                return m.group(0)
+            if m.group(1) is not None:
+                return "$" + m.group(1)
+            src = m.group(2)
+            path = m.group(3)
+            if src == "prev":
+                if not results:
+                    err_msg = f"variable no resuelta: $prev.{path} (sin paso previo)"
+                    return m.group(0)
+                cur = results[-1].get("summary", {})
+            else:
+                idx = int(src)
+                if idx < 1 or idx > len(results):
+                    err_msg = f"variable no resuelta: ${src}.{path} (paso {idx} no ejecutado)"
+                    return m.group(0)
+                cur = results[idx - 1].get("summary", {})
+
+            for seg in path.split("."):
+                if isinstance(cur, dict) and seg in cur:
+                    cur = cur[seg]
+                elif isinstance(cur, list) and seg.isdigit() and 0 <= int(seg) < len(cur):
+                    cur = cur[int(seg)]
+                else:
+                    err_msg = f"variable no resuelta: ${src}.{path}"
+                    return m.group(0)
+
+            if cur is None:
+                return ""
+            if isinstance(cur, bool):
+                return "true" if cur else "false"
+            if isinstance(cur, (dict, list)):
+                return json.dumps(cur, ensure_ascii=False)
+            return str(cur)
+
+        new_arg = _VAR_REF_RE.sub(_repl, raw_arg)
+        if err_msg is not None:
+            return None, err_msg
+        out_args.append(new_arg)
+
+    return out_args, None
+
+
+def _clean_role_hint(role):
+    if not isinstance(role, str) or not role.strip():
+        return ""
+    base = role.strip().split("[", 1)[0].lower()
+    return base if _ROLE_HINT_RE.match(base) else ""
+
+
+def _record_symbolic_token(entry):
+    if not isinstance(entry, dict):
+        return None
+    summary = entry.get("summary") if isinstance(entry.get("summary"), dict) else {}
+    el_meta = entry.get("element") if isinstance(entry.get("element"), dict) else {}
+    name = entry.get("name") or summary.get("name") or el_meta.get("name") or ""
+    if not isinstance(name, str):
+        return None
+    name = name.strip()
+    if not name or name.startswith("@"):
+        return None
+    role = entry.get("role") or summary.get("role") or el_meta.get("role") or el_meta.get("tag") or ""
+    hint = _clean_role_hint(role)
+    if "#" in name and not hint:
+        return None
+    return f"@{name}#{hint}" if hint else f"@{name}"
+
+
+def _convert_record_args(cmd, raw_args, entry):
+    sym = _record_symbolic_token(entry)
+    args_out = list(raw_args)
+    if not sym:
+        return args_out
+
+    if cmd in _BATCH_SINGLE_REF_CMDS:
+        for i, a in enumerate(args_out):
+            if _REF_RE.match(a):
+                args_out[i] = sym
+                break
+    elif cmd == "scroll" and args_out and _REF_RE.match(args_out[0]) and len(args_out) == 1:
+        args_out[0] = sym
+    elif cmd == "download" and args_out and _REF_RE.match(args_out[0]):
+        args_out[0] = sym
+    elif cmd == "ax":
+        for i, a in enumerate(args_out):
+            if a == "--root" and i + 1 < len(args_out) and _REF_RE.match(args_out[i + 1]):
+                args_out[i + 1] = sym
+                break
+            if a.startswith("--root=") and _REF_RE.match(a.split("=", 1)[1]):
+                args_out[i] = f"--root={sym}"
+                break
+    return args_out
+
+
+def _batch_steps_from_record(target):
+    cand = Path(target)
+    if cand.is_file():
+        rec_file = cand
+        rec_label = cand.stem
+    else:
+        name = target[:-6] if target.endswith(".jsonl") else target
+        try:
+            _validate_rec_name(name)
+        except SystemExit as e:
+            _batch_err(str(e))
+        rec_file = _records_dir() / f"{name}.jsonl"
+        rec_label = name
+    if not rec_file.is_file():
+        _batch_err(f"grabacion no encontrada: {target}")
+
+    entries = _read_jsonl(rec_file)
+    raw_steps = []
+    for idx, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict):
+            _batch_err(f"entrada invalida en grabacion '{rec_label}' linea {idx}", line=idx)
+        argv = entry.get("argv")
+        cmd_hint = entry.get("cmd")
+        if cmd_hint == "batch" or (isinstance(argv, list) and argv and str(argv[0]) == "batch"):
+            _batch_err(
+                f"grabacion '{rec_label}' contiene entrada 'batch' en linea {idx} "
+                f"(steps={entry.get('steps')}); --from-record solo soporta grabaciones paso a paso "
+                f"porque el resumen no conserva los pasos internos (usa el archivo de plan original)",
+                line=idx,
+                cmd="batch",
+                reason="batch-entry-not-expandable",
+            )
+        if not isinstance(argv, list) or not argv:
+            _batch_err(f"entrada sin 'argv' en grabacion '{rec_label}' linea {idx}", line=idx)
+        cmd = str(argv[0])
+        if cmd in ("record", "_collector"):
+            continue
+        if cmd == "replay":
+            _batch_err(
+                f"grabacion '{rec_label}' contiene comando 'replay' no expandible en linea {idx}",
+                line=idx,
+                cmd="replay",
+            )
+        raw_args = _convert_record_args(cmd, [str(a) for a in argv[1:]], entry)
+        raw_steps.append({"cmd": cmd, "args": raw_args})
+
+    return raw_steps, rec_file
 
 
 def _batch_parse_steps(raw_steps, parser, sub):
@@ -4383,6 +4735,16 @@ def _batch_parse_steps(raw_steps, parser, sub):
                 valid_commands=valid_cmds,
             )
 
+        assert_url = item.get("assert_url_contains")
+        if assert_url is not None and not isinstance(assert_url, str):
+            _batch_err(f"paso {idx} ({cmd}) 'assert_url_contains' debe ser string", step=idx, cmd=cmd)
+        assert_text = item.get("assert_text")
+        if assert_text is not None and not isinstance(assert_text, str):
+            _batch_err(f"paso {idx} ({cmd}) 'assert_text' debe ser string", step=idx, cmd=cmd)
+        assert_ok = item.get("assert_ok")
+        if assert_ok is not None and not isinstance(assert_ok, bool):
+            _batch_err(f"paso {idx} ({cmd}) 'assert_ok' debe ser boolean", step=idx, cmd=cmd)
+
         err_buf = io.StringIO()
         out_buf = io.StringIO()
         try:
@@ -4398,6 +4760,9 @@ def _batch_parse_steps(raw_steps, parser, sub):
             "args": step_args,
             "parsed": parsed_args,
             "continue_on_error": bool(item.get("continue_on_error", False)),
+            "assert_url_contains": assert_url,
+            "assert_text": assert_text,
+            "assert_ok": assert_ok,
         })
 
     return normalized
@@ -4408,8 +4773,8 @@ def _batch_cap_summary(summary, limit=_BATCH_SUMMARY_CAP):
     if len(s) <= limit:
         return summary
 
-    # First trim list fields (e.g. matches) while preserving ok/count.
-    for list_key in ("matches", "items", "in_view_refs", "dialogs", "names"):
+    # First trim list fields (e.g. matches, candidates) while preserving ok/count.
+    for list_key in ("matches", "items", "in_view_refs", "dialogs", "names", "candidates"):
         val = summary.get(list_key)
         while isinstance(val, list) and len(val) > 1 and len(json.dumps(summary, ensure_ascii=False)) > limit:
             val.pop()
@@ -4430,7 +4795,7 @@ def _batch_cap_summary(summary, limit=_BATCH_SUMMARY_CAP):
         summary[k] = cur[:new_len] + "..."
 
     # Last resort: drop secondary keys while keeping ok/error/title/url/count.
-    keep = {"ok", "error", "title", "url", "count", "filled", "clicked", "text", "output"}
+    keep = {"ok", "error", "reason", "candidates", "title", "url", "count", "filled", "clicked", "text", "output"}
     for k in [key for key in list(summary.keys()) if key not in keep]:
         if len(json.dumps(summary, ensure_ascii=False)) <= limit:
             break
@@ -4465,8 +4830,8 @@ def _batch_extract_summary(cmd, stdout_text, stderr_text, step_code, step_exc):
                 if compact_d:
                     summary[k] = compact_d
             elif isinstance(v, list):
-                if k in ("matches", "dialogs", "in_view_refs", "names"):
-                    summary[k] = v[:5]
+                if k in ("matches", "dialogs", "in_view_refs", "names", "candidates"):
+                    summary[k] = v[:10] if k == "candidates" else v[:5]
                 else:
                     summary[f"{k}_count"] = len(v)
             else:
@@ -4498,54 +4863,110 @@ def _batch_extract_summary(cmd, stdout_text, stderr_text, step_code, step_exc):
     return _batch_cap_summary(summary)
 
 
+def _batch_eval_asserts(st, summary, raw_step_ok, last_url):
+    """Evaluate step assertions; return (final_ok, assert_reason_or_none)."""
+    assert_ok = st.get("assert_ok")
+    assert_url = st.get("assert_url_contains")
+    assert_text = st.get("assert_text")
+
+    if assert_ok is False:
+        if raw_step_ok:
+            return False, "assert failed: expected ok=false, got ok=true"
+        effective_ok = True
+    elif assert_ok is True:
+        if not raw_step_ok:
+            return False, "assert failed: expected ok=true, got ok=false"
+        effective_ok = True
+    else:
+        if not raw_step_ok:
+            return False, None
+        effective_ok = True
+
+    if assert_url is not None:
+        cur_url = summary.get("url")
+        if not isinstance(cur_url, str):
+            cur_url = last_url or str(_read_json(_snap_path(), {}).get("url", "") or "")
+        if assert_url not in cur_url:
+            return False, f"assert failed: url '{cur_url}' does not contain '{assert_url}'"
+
+    if assert_text is not None:
+        hay_parts = []
+        for tk in ("text", "title", "h1", "output", "result", "name"):
+            tv = summary.get(tk)
+            if isinstance(tv, str) and tv:
+                hay_parts.append(tv)
+            elif tv is not None and not isinstance(tv, (dict, list, bool)):
+                hay_parts.append(str(tv))
+        if not any(assert_text in part for part in hay_parts):
+            return False, f"assert failed: text '{assert_text}' not found in summary"
+
+    return effective_ok, None
+
+
 def cmd_batch(args):
-    if args.steps is not None and args.source is not None:
-        _batch_err("usa <file.json>/'-' o --steps, no ambos")
-    if args.steps is None and args.source is None:
-        _batch_err("indica <file.json>, '-' para stdin, o --steps '<json>'")
+    sources = sum(1 for x in (args.steps, args.source, args.from_record) if x is not None)
+    if sources > 1:
+        _batch_err("usa solo uno de: <file.json>/'-', --steps, o --from-record")
+    if sources == 0:
+        _batch_err("indica <file.json>, '-' para stdin, --steps '<json>', o --from-record <name>")
     if args.timeout <= 0:
         _batch_err("--timeout debe ser mayor que 0")
 
-    if args.steps is not None:
-        raw_text = args.steps
-    elif args.source == "-":
-        raw_text = sys.stdin.read()
+    from_record_path = None
+    if args.from_record is not None:
+        raw_steps, rec_file = _batch_steps_from_record(args.from_record)
+        from_record_path = str(rec_file)
     else:
-        src_path = Path(args.source)
-        if not src_path.is_file():
-            _batch_err(f"archivo no encontrado: {args.source}")
-        raw_text = src_path.read_text(encoding="utf-8")
+        if args.steps is not None:
+            raw_text = args.steps
+        elif args.source == "-":
+            raw_text = sys.stdin.read()
+        else:
+            src_path = Path(args.source)
+            if not src_path.is_file():
+                _batch_err(f"archivo no encontrado: {args.source}")
+            raw_text = src_path.read_text(encoding="utf-8")
 
-    try:
-        raw_steps = json.loads(raw_text)
-    except json.JSONDecodeError as e:
-        _batch_err(f"JSON invalido: {e}")
+        try:
+            raw_steps = json.loads(raw_text)
+        except json.JSONDecodeError as e:
+            _batch_err(f"JSON invalido: {e}")
 
     parser, sub, dispatch = _build_parser()
     steps = _batch_parse_steps(raw_steps, parser, sub)
 
     if args.dry_run:
-        plan = [
-            {
+        plan = []
+        for st in steps:
+            item = {
                 "n": st["n"],
                 "cmd": st["cmd"],
                 "args": st["args"],
-                **({"continue_on_error": True} if st["continue_on_error"] else {}),
             }
-            for st in steps
-        ]
-        print(json.dumps({
+            if st["continue_on_error"]:
+                item["continue_on_error"] = True
+            if st["assert_url_contains"] is not None:
+                item["assert_url_contains"] = st["assert_url_contains"]
+            if st["assert_text"] is not None:
+                item["assert_text"] = st["assert_text"]
+            if st["assert_ok"] is not None:
+                item["assert_ok"] = st["assert_ok"]
+            plan.append(item)
+        out = {
             "ok": True,
             "dry_run": True,
+            **({"from_record": from_record_path} if from_record_path is not None else {}),
             "count": len(plan),
             "timeout": args.timeout,
             "steps": plan,
-        }, ensure_ascii=False))
+        }
+        print(json.dumps(out, ensure_ascii=False))
         return
 
     t_batch_start = time.monotonic()
     results = []
     failed_step = None
+    failed_reason = None
     last_title = ""
     last_url = ""
 
@@ -4564,50 +4985,91 @@ def cmd_batch(args):
                 failed_step = st["n"]
             break
 
-        step_out = io.StringIO()
-        step_err = io.StringIO()
-        step_code = 0
-        step_exc = None
         t_step = time.monotonic()
-        try:
-            with contextlib.redirect_stdout(step_out), contextlib.redirect_stderr(step_err):
-                dispatch[st["cmd"]](st["parsed"])
-        except SystemExit as e:
-            if isinstance(e.code, int):
-                step_code = e.code
-            elif e.code is None:
-                step_code = 0
+        effective_args, var_err = _batch_subst_vars(st["args"], results)
+        step_parsed = None
+        pre_err = None
+        if var_err is not None:
+            pre_err = {"error": var_err}
+        else:
+            if effective_args != st["args"]:
+                err_buf = io.StringIO()
+                out_buf = io.StringIO()
+                try:
+                    with contextlib.redirect_stderr(err_buf), contextlib.redirect_stdout(out_buf):
+                        step_parsed = parser.parse_args([st["cmd"], *effective_args])
+                except SystemExit:
+                    msg = (err_buf.getvalue() or out_buf.getvalue() or f"argumentos invalidos en paso {st['n']}").strip()
+                    pre_err = {"error": msg}
             else:
-                step_code = 1
-                step_exc = str(e.code)
-        except Exception as e:
-            step_code = 1
-            step_exc = f"{type(e).__name__}: {e}"
-        step_ms = int(round((time.monotonic() - t_step) * 1000))
+                step_parsed = argparse.Namespace(**vars(st["parsed"]))
 
-        summary = _batch_extract_summary(
-            st["cmd"],
-            step_out.getvalue(),
-            step_err.getvalue(),
-            step_code,
-            step_exc,
-        )
-        step_ok = bool(summary.get("ok", False)) and (step_code == 0)
+        if pre_err is None:
+            pre_err = _resolve_parsed_symbolic_refs(step_parsed)
+
+        if pre_err is not None:
+            step_ms = int(round((time.monotonic() - t_step) * 1000))
+            summary = _batch_cap_summary({"ok": False, **pre_err})
+            raw_step_ok = False
+        else:
+            step_out = io.StringIO()
+            step_err = io.StringIO()
+            step_code = 0
+            step_exc = None
+            try:
+                with contextlib.redirect_stdout(step_out), contextlib.redirect_stderr(step_err):
+                    dispatch[st["cmd"]](step_parsed)
+            except SystemExit as e:
+                if isinstance(e.code, int):
+                    step_code = e.code
+                elif e.code is None:
+                    step_code = 0
+                else:
+                    step_code = 1
+                    step_exc = str(e.code)
+            except Exception as e:
+                step_code = 1
+                step_exc = f"{type(e).__name__}: {e}"
+            step_ms = int(round((time.monotonic() - t_step) * 1000))
+
+            summary = _batch_extract_summary(
+                st["cmd"],
+                step_out.getvalue(),
+                step_err.getvalue(),
+                step_code,
+                step_exc,
+            )
+            raw_step_ok = bool(summary.get("ok", False)) and (step_code == 0)
+
         if isinstance(summary.get("title"), str):
             last_title = summary["title"]
         if isinstance(summary.get("url"), str):
             last_url = summary["url"]
 
-        results.append({
+        step_ok, assert_reason = _batch_eval_asserts(st, summary, raw_step_ok, last_url)
+        if assert_reason is not None:
+            summary["ok"] = False
+            summary["reason"] = assert_reason
+            summary["error"] = assert_reason
+            summary = _batch_cap_summary(summary)
+        elif st.get("assert_ok") is False and not raw_step_ok:
+            summary["ok"] = True
+
+        step_entry = {
             "n": st["n"],
             "cmd": st["cmd"],
             "ok": step_ok,
             "ms": step_ms,
             "summary": summary,
-        })
+        }
+        if assert_reason is not None:
+            step_entry["reason"] = assert_reason
+        results.append(step_entry)
         if not step_ok:
             if failed_step is None:
                 failed_step = st["n"]
+                if assert_reason is not None:
+                    failed_reason = assert_reason
             if not st["continue_on_error"]:
                 break
 
@@ -4622,6 +5084,7 @@ def cmd_batch(args):
         "ok": all_ok,
         "steps": results,
         "failed_step": failed_step,
+        **({"reason": failed_reason} if failed_reason is not None else {}),
         "title": last_title,
         "url": last_url,
     }
@@ -4864,6 +5327,7 @@ def _build_parser():
     bt_p = sub.add_parser("batch")
     bt_p.add_argument("source", nargs="?", default=None)
     bt_p.add_argument("--steps", default=None)
+    bt_p.add_argument("--from-record", dest="from_record", default=None)
     bt_p.add_argument("--dry-run", action="store_true")
     bt_p.add_argument("--timeout", type=float, default=120.0)
 
@@ -4939,6 +5403,29 @@ def _build_parser():
     return p, sub, dispatch
 
 
+def _record_pre_ref_meta(args):
+    ref_attrs = _ref_attrs_for_parsed(args)
+    if not ref_attrs:
+        return None
+    ref_val = getattr(args, ref_attrs[0], None)
+    if not isinstance(ref_val, str) or not _REF_RE.match(ref_val):
+        return None
+    snap = _read_json(_snap_path(), {})
+    if not snap:
+        return None
+    for el in snap.get("elements") or []:
+        if isinstance(el, dict) and el.get("ref") == ref_val:
+            meta = {}
+            if isinstance(el.get("name"), str) and el["name"].strip():
+                meta["name"] = el["name"].strip()
+            if isinstance(el.get("role"), str) and el["role"].strip():
+                meta["role"] = el["role"].strip()
+            elif isinstance(el.get("tag"), str) and el["tag"].strip():
+                meta["role"] = el["tag"].strip()
+            return meta or None
+    return None
+
+
 def main():
     p, _, dispatch = _build_parser()
     args = p.parse_args()
@@ -4948,6 +5435,7 @@ def main():
         dispatch[args.cmd](args)
         return
 
+    pre_meta = _record_pre_ref_meta(args)
     t0 = time.monotonic()
     rec_buf = io.StringIO()
     orig_stdout = sys.stdout
@@ -4965,6 +5453,10 @@ def main():
         sys.stdout = orig_stdout
         ms = int(round((time.monotonic() - t0) * 1000))
         rec_summary = _record_extract_summary(rec_buf.getvalue(), exit_code)
+        if pre_meta:
+            for mk, mv in pre_meta.items():
+                if mk not in rec_summary:
+                    rec_summary[mk] = mv
         entry = {
             "ts": round(time.time(), 3),
             "argv": list(sys.argv[1:]),

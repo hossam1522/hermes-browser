@@ -111,7 +111,7 @@ Environment: `HB_CDP` (default `http://127.0.0.1:9224`), `HB_STATE`
 | `perf` | `Performance.getMetrics` + `performance.getEntriesByType('navigation')[0]` summary |
 | `sw` | Best-effort `navigator.serviceWorker.getRegistrations()` summary `[{scope, state, ...}]` |
 | `permission <name> <grant\|deny\|prompt\|reset>` | Manage origin permissions (`Browser.setPermission`/`grantPermissions`); validates known names, soft-fails unknown |
-| `batch [<file.json>\|-] [--steps JSON] [--dry-run] [--timeout S]` | Execute up to 50 steps in-process in ONE call; prints `{ok, steps, failed_step, title, url}` |
+| `batch [<file.json>\|-\|--from-record <name>] [--steps JSON] [--dry-run] [--timeout S]` | Execute up to 50 steps in-process in ONE call with symbolic `@refs`, `$prev` vars, and step asserts; prints `{ok, steps, failed_step, [reason,] title, url}` |
 | `route "<task description>"` | Deterministic classifier recommending `hb`, `harness`, or `either` with scores, reasons, and hint |
 
 Refs are per snapshot generation: after any navigation or frame switch, re-run `snapshot`
@@ -189,6 +189,49 @@ overall `--timeout` default `120` s; bans `batch`, `record start/stop/replay`, `
 caps each step `summary` to ~600 chars (never echoing `fill`/`storage`/`cookies` secret values),
 and counts as ONE `{cmd: "batch", steps: n}` entry when `record` is active.
 
+#### Durable plans: `--from-record`, symbolic `@refs`, `$prev`, and step asserts
+
+- **`batch --from-record <name>`:** Converts a stepwise `STATE/records/<name>.jsonl` recording
+  into a batch plan (`--dry-run` prints the converted JSON steps without executing). Wrapper/daemon
+  entries (`record`, `_collector`) are skipped. If a recording entry captured element `name`/`role`
+  metadata in `summary` (all ref commands recorded by `hb` do when `snapshot.json` has the ref),
+  literal `eN` refs are rewritten automatically to `@<name>` / `@<name>#<role>`; entries without
+  element metadata keep their literal ref. **Fails loud** with a clear JSON error
+  (`reason: "batch-entry-not-expandable"`) if the recording contains a `batch` entry, because
+  `record` only logs the batch summary/step count and cannot reconstruct inner steps (use the
+  original plan file instead).
+- **Symbolic refs (`@<text>` and `@<text>#<rolehint>`):** Inside `batch` (and `record replay`),
+  any ref-position argument starting with `@` resolves per-step at execution time against the
+  **latest** `snapshot.json` (case-insensitive; visible elements first, exact `name` match before
+  substring match, with fallback to `label`/`placeholder`/`id`/`name_attr`). Optional `#<rolehint>`
+  filters by role/tag/type (`#button`, `#link`, `#input`, `#textbox`, `#checkbox`, `#select`, etc.).
+  Prefix with `@@` to escape to a literal `@` (`@@literal` → `@literal`). If no element matches,
+  the step fails with `{error: "symbolic ref not found: @X", candidates: [...]}`.
+- **Previous-step variable substitution (`$prev.<key>` and `$<n>.<key>`):** Arguments in `batch`
+  can reference fields from the previous step's summary (`$prev.url`, `$prev.title`) or a 1-based
+  prior step (`$1.url`), with dotted key traversal and `$$` escape to literal `$`. Unresolved
+  references fail the step loudly.
+- **Step assertions (`assert_url_contains`, `assert_text`, `assert_ok`):** Optional fields on any
+  `batch` step object:
+  - `"assert_url_contains": "<substr>"` — verifies the step's URL (or latest batch/snapshot URL) contains `<substr>`.
+  - `"assert_text": "<substr>"` — verifies `<substr>` appears in the step's `summary` (`text`, `title`, `h1`, `output`, `result`, `name`).
+  - `"assert_ok": true|false` — verifies command success; `assert_ok: false` inverts (expects the command to fail).
+  - On assertion failure, the envelope returns `ok: false`, `failed_step`, `reason: "assert failed: ..."`, exits `1`, and stops execution unless `"continue_on_error": true` is set on that step.
+
+Example 3 — Symbolic login plan with assertions:
+
+```json
+[
+  {"cmd": "navigate", "args": ["https://the-internet.herokuapp.com/login"]},
+  {"cmd": "snapshot"},
+  {"cmd": "fill", "args": ["@Username#input", "tomsmith"]},
+  {"cmd": "fill", "args": ["@Password#input", "SuperSecretPassword!"]},
+  {"cmd": "click", "args": ["@Login#button"], "assert_url_contains": "/secure"},
+  {"cmd": "wait", "args": ["text", "You logged into a secure area!", "--timeout", "10"]},
+  {"cmd": "text", "args": ["--selector", "#flash"], "assert_url_contains": "/secure", "assert_text": "You logged into a secure area!"}
+]
+```
+
 `hb route "<task>"` gives a deterministic heuristic recommendation (`hb`, `harness`, or `either`):
 
 | Scenario / Model | Recommended | Why |
@@ -254,6 +297,15 @@ and counts as ONE `{cmd: "batch", steps: n}` entry when `record` is active.
   `clipboard-write`, `midi`, etc.), soft-fails unknown names, and keeps `grant`/`deny`
   overrides alive via `_collector` until `reset`/`prompt` (since Chromium resets
   `Browser.setPermission` when the WebSocket closes).
+- **Record format & `batch --from-record`:** `STATE/records/<name>.jsonl` stores one JSONL
+  entry per CLI command (`{ts, argv, summary, ms}`). Stepwise ref commands capture element
+  `name` and `role` in `summary` from the pre-action snapshot so `--from-record` can rewrite
+  `eN` refs to `@name#role`, while legacy recordings (or commands without snapshot element
+  metadata) keep literal `eN` refs. When `record` is active during `hb batch`, only a single
+  `{cmd: "batch", steps: n}` summary entry is logged, so `--from-record` cannot expand nested
+  `batch` entries and fails loud (`batch-entry-not-expandable`); keep the original plan JSON
+  file to re-run batch flows. Symbolic `@refs` require a snapshot in the batch (e.g. a
+  preceding `navigate` or `snapshot` step) before resolving.
 
 ## Hermes Agent skill
 

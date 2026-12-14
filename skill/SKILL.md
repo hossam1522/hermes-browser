@@ -82,9 +82,34 @@ docker exec hermes python3 /opt/data/browser/hb.py touchscreen <on|off|status> |
 docker exec hermes python3 /opt/data/browser/hb.py printmedia <screen|print|clear|status> | throttle <none|slow4g|cpu4x|clear|status>
 docker exec hermes python3 /opt/data/browser/hb.py ax [--root <ref>] | axfind <text>
 docker exec hermes python3 /opt/data/browser/hb.py cache clear | perf | sw | permission <name> <grant|deny|prompt|reset>
-docker exec hermes python3 /opt/data/browser/hb.py batch <file.json|-> [--steps '<json>'] [--dry-run] [--timeout 120]
+docker exec hermes python3 /opt/data/browser/hb.py batch <file.json|-|--from-record <name>> [--steps '<json>'] [--dry-run] [--timeout 120]
 docker exec hermes python3 /opt/data/browser/hb.py route "<descripcion de tarea>"
 ```
+
+## Flujo por defecto con modelos baratos: batch-first
+
+**Regla:** si el modelo es barato/rápido/gratuito **O** la tarea es un formulario, login o flujo repetitivo (clics por texto, checkboxes, dropdowns, esperas):
+
+1. **Redacta el plan JSON una sola vez** usando **refs simbólicas** (`@Texto`, `@Texto#rol`, p. ej. `@Username`, `@Password`, `@Login#button`) y **asserts por paso** (`assert_url_contains`, `assert_text`, `assert_ok`), además de `$prev.<key>` / `$<n>.<key>` si un paso reutiliza la salida del anterior.
+2. **Guárdalo con `write_file`** en `plan.json` (o pásalo por stdin / `--steps`).
+3. **Ejecuta UNA sola llamada a terminal:** `python3 /opt/data/browser/hb.py batch plan.json` (o `hb batch --from-record <grabacion>` si el flujo ya se grabó paso a paso).
+4. **Lee el sobre JSON** `{ok, steps, failed_step, reason, title, url}`: si `ok` es `false`, **corrige únicamente el paso `failed_step`** y vuelve a ejecutar `batch` (no caigas en bucles de JS paso a paso).
+
+Ejemplo completo de login con `@refs` simbólicas y `assert_*` (`plan.json`):
+
+```json
+[
+  {"cmd": "navigate", "args": ["https://the-internet.herokuapp.com/login"]},
+  {"cmd": "snapshot"},
+  {"cmd": "fill", "args": ["@Username#input", "tomsmith"]},
+  {"cmd": "fill", "args": ["@Password#input", "SuperSecretPassword!"]},
+  {"cmd": "click", "args": ["@Login#button"], "assert_url_contains": "/secure"},
+  {"cmd": "wait", "args": ["text", "You logged into a secure area!", "--timeout", "10"]},
+  {"cmd": "text", "args": ["--selector", "#flash"], "assert_url_contains": "/secure", "assert_text": "You logged into a secure area!"}
+]
+```
+
+**Routing (`hb route "<tarea>"`):** para un **modelo fuerte de código** haciendo extracción estructurada one-shot (`querySelector`, `evaluate`, filas de tabla, XPath/JSON), sigue prefiriendo el `harness` (`browser_exec`); para modelos baratos o flujos interactivos/repetibles, usa `hb batch` (batch-first).
 
 ## Cookbook de bucles (barato en tokens y determinista)
 
@@ -114,7 +139,7 @@ docker exec hermes python3 /opt/data/browser/hb.py route "<descripcion de tarea>
    - `net start` + `console start` → `navigate` / `click` → `net list --type fetch` / `console --limit 20`.
    - Solo si necesitas cuerpo de respuesta: `net bodies on` → `net body <requestId>`. Al final: `net stop` + `console stop`.
 10. **Grabar flujo y extraer estructura:**
-    - `record start flujo` → pasos (`navigate`, `click`, `fill`...) → `record stop flujo` → `record replay flujo --dry-run` (o sin `--dry-run` para re-ejecutar).
+    - `record start flujo` → pasos (`navigate`, `snapshot`, `fill`, `click`...) → `record stop flujo` → `batch --from-record flujo --dry-run` (convierte a plan JSON, reescribiendo refs a `@nombre#rol` si el registro guardó metadatos) o `batch --from-record flujo` / `record replay flujo`.
     - `meta`, `links --same-host`, `images`, `attr e1 href` leen del último snapshot/DOM sin escribir JS.
 11. **Descargas en headless:**
     - `download dir /tmp/dl` (mantiene `Browser.setDownloadBehavior` vía collector y persiste en `config.json`) → `snapshot` → `download e2` (espera hasta 10s a que aparezca el fichero) → `downloads` → `download dir clear` al terminar.
@@ -126,10 +151,11 @@ docker exec hermes python3 /opt/data/browser/hb.py route "<descripcion de tarea>
     - Prefiere `ax` / `axfind "Texto"` para leer jerarquía semántica (roles, nombres, `children_refs`, tope 400); prefiere `snapshot` para obtener refs `e1..eN` clicables.
 14. **Rendimiento, caché, SW y permisos:**
     - `perf` devuelve métricas CDP + tiempos de navegación (`domContentLoaded`, `loadEvent`); `cache clear` limpia caché de navegador + CacheStorage; `sw` lista service workers; `permission geolocation deny` → `permission geolocation reset` al acabar.
-15. **batch para modelos baratos (y guía de routing):**
-    - Emite el plan JSON **UNA sola vez** (`[{"cmd":"navigate","args":[...]}, {"cmd":"fill","args":[...]}, {"cmd":"click","args":[...]}, {"run":"wait text Listo --timeout 10"}]`), ejecútalo en **una llamada a terminal** (`hb batch plan.json` / `hb batch --steps '...'` / `hb batch -`) y lee el sobre `{ok, steps, failed_step, title, url}`.
-    - Usa `hb route "<tarea>"` para decidir herramienta: **modelo fuerte + extracción one-shot** (`querySelector`, `evaluate`, filas de tabla, JSON/XPath) → `harness` (`browser_exec`); **modelo barato o flujo repetitivo** (login, formularios, checkboxes, dropdowns, clics por texto, goto+wait) → `hb batch`.
-    - Límite de 50 pasos, `--timeout` global (120 s por defecto), `--dry-run` valida comandos/args sin ejecutar. Prohibidos dentro de `batch`: `batch`, `record start/stop/replay`, `_collector`. Si `record` está activo, un `batch` cuenta como 1 entrada.
+15. **batch avanzado (refs simbólicas, asserts, `$prev` y `--from-record`):**
+    - Usa `@Texto` o `@Texto#button|link|input|textbox` en argumentos de ref dentro de `batch` y `record replay` (se resuelve por paso contra el snapshot más reciente: visible primero, exacto > subcadena; `@@literal` escapa a `@literal`; si falla devuelve `{error, candidates}`).
+    - `$prev.<key>` (y `$<n>.<key>`, base 1) sustituye campos del resumen de pasos previos (p. ej. `'$prev.url'`).
+    - Asserts opcionales por paso: `"assert_url_contains"`, `"assert_text"`, `"assert_ok": true|false`. Si falla, el sobre devuelve `ok:false`, `failed_step`, `reason:"assert failed: ..."` y código de salida `1` (detiene salvo `"continue_on_error": true`).
+    - `batch --from-record <nombre>` solo funciona con grabaciones paso a paso (si el registro contiene un `batch`, falla explícitamente porque el resumen no conserva los pasos internos). Usa `hb route "<tarea>"` para decidir entre `hb` y `harness` (`browser_exec`).
 
 ## Cuándo NO usarlo
 
