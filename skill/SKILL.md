@@ -7,7 +7,13 @@ description: "Use when driving web pages: hb CLI gives Claude-in-Chrome-style re
 
 Patrón Claude-in-Chrome sin extensión: **snapshot determinista con refs estables** en vez de
 hacer que el modelo escriba Python/JS por turno. El CLI vive en el contenedor:
-`/opt/data/browser/hb.py` (fuente: este skill). CDP `http://127.0.0.1:9224`, perfil persistente
+`/opt/data/browser/hb.py` es un **shim** sobre el paquete `hb/` desplegado junto a él
+(`hb/state.py`, `hb/cdp.py`, `hb/snapshot.py`, `hb/input.py`, `hb/cmds_*.py`, `hb/emulate.py`,
+`hb/collector.py`, `hb/record.py`, `hb/meta.py`, `hb/downloads.py`, `hb/storage.py`, `hb/touch.py`,
+`hb/ax.py`, `hb/perf.py`, `hb/batchvars.py`, `hb/refs.py`, `hb/batch.py`, `hb/batchexec.py`,
+`hb/plans.py`, `hb/route.py`, `hb/cli.py`); nunca despliegues el shim sin el paquete.
+Fuente: este skill (copia pública `github.com/hossam1522/hermes-browser`, trabajo en
+`~/projects/hermes-browser`). CDP `http://127.0.0.1:9224`, perfil persistente
 `/opt/data/browser-profile`. Estado (`snapshot.json`, `active.json`, `frame.json`, `config.json`) en `/opt/data/browser-hb/9224/`.
 
 ## Uso (vía terminal, dentro de hermes)
@@ -87,13 +93,24 @@ docker exec hermes python3 /opt/data/browser/hb.py plan <save|list|show|run|rm|s
 docker exec hermes python3 /opt/data/browser/hb.py route "<descripcion de tarea>"
 ```
 
+## Routing por defecto (impuesto, medido con 3 reps)
+
+Antes de tocar el navegador, decide la vía. Datos (Ember gratis, medianas de 3 reps, tareas Wikipedia-dura y extracción):
+
+- **Modelo principal barato/gratis (p. ej. Ember) → `hb batch` SIEMPRE en navegador.** No orquestes paso a paso por terminal (el stepwise timeoutó a los 300 s en el login quemando 57,8k tokens; batch lo completó con ~40 % menos salida). Escribe el plan una vez, una llamada, lee el sobre.
+- **Modelo fuerte que programa (Luna y similares, vía delegación) → harness (`browser_exec`)** para extracción one-shot: en extracción mediana 22 s harness vs 62 s hb paso-a-paso. Obligar a un modelo que programa bien a ir por comandos lo frena (106–118 s vs 23–32 s medidos).
+- **Formularios/login/creds de prueba → `hb fill`/`hb batch`** incluso con modelo fuerte: Luna+harness se negó dos veces a rellenar vía vault; por `hb fill` entró sin fricción.
+- Empate en navegación dura (35 s ambos en mediana): elige por disponibilidad — si el modelo barato va a programar JS, mejor `hb batch` (determinista, nunca timeoutea).
+
+Ante la duda: `hb route "<tarea>"` clasifica con razones. Y recuerda: n=1 miente (varianza 2–3× entre pases); para cambiar esta regla hacen falta 2+ reps y tokens de `session_model_usage`, no solo cronómetro.
+
 ## Flujo por defecto con modelos baratos: batch-first
 
-**Regla:** si el modelo es barato/rápido/gratuito **O** la tarea es un formulario, login o flujo repetitivo (clics por texto, checkboxes, dropdowns, esperas):
+**Regla (impuesta para el modelo principal barato/gratis):** en navegador, batch-first SIEMPRE — plan JSON una vez, una llamada, sobre leído. Solo delega al harness si el modelo activo es fuerte programando (ver Routing arriba) o si un paso batch falla dos veces seguidas con la misma causa. La tarea es formulario/login/repetitiva (clics por texto, checkboxes, dropdowns, esperas): batch-first sin excepción.
 
 1. **Redacta el plan JSON una sola vez** usando **refs simbólicas** (`@Texto`, `@Texto#rol`, p. ej. `@Username`, `@Password`, `@Login#button`) y **asserts por paso** (`assert_url_contains`, `assert_page_contains`, `assert_page_not_contains`, `assert_title_contains`, `assert_text`, `assert_ok`), además de `$prev.<key>` / `$<n>.<key>` si un paso reutiliza la salida del anterior.
-2. **Guárdalo con `write_file`** en `plan.json` (o pásalo por stdin / `--steps`).
-3. **Ejecuta UNA sola llamada a terminal:** `python3 /opt/data/browser/hb.py batch plan.json` (añade `--heal` para auto-reparar typos únicos en `@ref`, o usa `hb batch --from-record <grabacion>` si el flujo ya se grabó paso a paso).
+2. **Guárdalo con `write_file` DENTRO del root seguro** (`/opt/data/...`, p. ej. `/opt/data/browser-hb/plan.json`) — nunca en `/tmp/...` ni rutas del host: `write_file` rechaza todo lo que esté fuera de `HERMES_WRITE_SAFE_ROOT` y el modelo perderá llamadas probando rutas. Alternativamente pásalo por stdin (`batch -`) o con `--steps '<json>'` solo para planes cortos (la quoting se rompe con JSON grande).
+3. **Ejecuta UNA sola llamada a terminal:** `docker exec hermes python3 /opt/data/browser/hb.py batch /opt/data/browser-hb/plan.json` (añade `--heal` para auto-reparar typos únicos en `@ref`, o usa `hb batch --from-record <grabacion>` si el flujo ya se grabó paso a paso).
 4. **Lee el sobre JSON** `{ok, steps, failed_step, reason, title, url}`: si `ok` es `false`, revisa `suggestions` en el paso `failed_step`, **corrige únicamente ese paso** y vuelve a ejecutar `batch` (no caigas en bucles de JS paso a paso).
 
 Ejemplo completo de login con `@refs` simbólicas y `assert_*` (`plan.json`):
@@ -189,6 +206,8 @@ Ejemplo completo de login con `@refs` simbólicas y `assert_*` (`plan.json`):
 - `throttle` y `permission` mantienen estado activo en la sesión vía `_collector`; `throttle` se limpia al hacer `throttle clear` o `closetab`.
 - `disabled`/`checked`/`selected`/`readonly`/`label`/`id`/`name_attr` vienen en el snapshot: úsalos antes de actuar.
 - Coste: cada comando es 1 llamada a terminal (~0,2–1,5 s). El modelo solo elige refs, no programa contra la página.
+- **Shell-quoting de secretos**: `--var PASS=...` entrecomillado con `!` pierde el `!` por history-expansion en shells interactivos (el campo queda vacío y el assert falla con la URL sin cambiar). Cita siempre con comillas simples (`--var 'PASS=...!'`) o guarda el secreto en un `--vars-file` fuera del plan.
+- **Versión desplegada vs modelo**: si un modelo declara que un comando «no existe» (p. ej. `batch` no es `invalid choice`), sospecha primero de un `hb.py` desplegado viejo (el agente gastó 145 s reportando un batch inexistente que en realidad era stepwise). Verifica con `hb.py --help` que lista el comando antes de culpar al modelo o al diseño.
 
 ## Puesta en marcha en un servidor headless (una sola vez)
 
@@ -211,3 +230,16 @@ navegación a `deepseek-v4.1-flash` y `glm-5.3-flash` en tiempo y acierto; un mo
 caro en catálogo no aportó ventaja en esa tarea. Pínealo en `delegation.model` y
 `auxiliary.vision.model` y deja el main barato/gratis para orquestar. Antes de pinnear,
 prueba el id con un one-shot real: un id puede estar en config y devolver 404 en la gateway.
+
+## Estructura del código `hb` (disciplina de tamaño)
+
+- **Ningún fichero Python supera 400 líneas** (tope duro, objetivo 250–400): `tests/test_linebudget.py` recorre `hb/*.py` + shim y **falla** si alguno pasa de 400. Al crecer un módulo, pártelo por responsabilidad en el mismo cambio. Un monolito de miles de líneas hace cada revisión, diff y delegación caros y opacos.
+- El paquete `hb/` se despliega **entero** junto al shim `hb.py`: copia shim + directorio `hb/` a `/opt/data/browser/` (repo: raíz `hb.py` + `hb/`, espejo en `skill/scripts/`). Verificar las tres copias con `md5sum` antes de dar por sincronizado; difieren solo en defaults por env (`HB_CDP`/`HB_STATE`), nunca en lógica.
+- `hb/cli.py` es el único cableador (importa todos los `cmd_*`); romper ciclos con imports perezosos dentro de función, no moviendo lógica a `cli.py`.
+- Refactor de partición = mover funciones **verbatim** (mismos cuerpos); los tests se tocan solo en rutas de import/patch (`hb.<modulo>.<nombre>`) y cada cambio de test se lista en el informe. Prueba de paridad: `--help` byte-idéntico antes/después y suite completa verde.
+
+## Iterar `hb` con `agy` (delegación + verificación propia)
+
+Para features gordas: spec por fichero con criterios de aceptación → `agy` (Gemini 4 Hydrogen High) en workdir `/opt/data/work/<job>` dentro del contenedor → **verificar tú mismo** (diff/cmp entre copias, `py_compile`, suite completa, smoke real contra CDP 9224 en pestaña desechable) → desplegar en las tres copias → commit firmado y push verificando `commit.verification` en remoto por API. Nunca te creas el resumen del subagente: re-ejecuta tests y al menos una prueba real; los informes de cierre traen líneas inventadas.
+
+Trampas de staging medidas: `/opt/data/work` en host y contenedor **no** es el mismo directorio (copiar desde el host por esa ruta deja un staging vacío); usa `docker cp` en ambos sentidos y `docker exec hermes mkdir -p` para crear dirs. El symlink `agy` desaparece al recrear el contenedor: `docker exec hermes ln -sf /opt/data/bin/agy /usr/local/bin/agy` y probea el modelo con un one-shot real antes de lanzar (un id listado puede no estar habilitado).
